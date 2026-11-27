@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DSH Subagents</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=1.0.0">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="host-pill" class="host-pill" title="正在检测 DSH 服务状态...">
+          <span class="host-dot"></span>
+          <span id="host-label">检测中</span>
+        </span>
+      </div>
+      <div class="topbar-right">
+        <div class="segmented" role="group" aria-label="任务范围">
+          <button type="button" class="seg-btn on" data-scope="session">
+            本会话 <span id="count-session" class="seg-count">0</span>
+          </button>
+          <button type="button" class="seg-btn" data-scope="all">
+            全部 <span id="count-all" class="seg-count">0</span>
+          </button>
+        </div>
+        <button type="button" id="refresh-btn" class="icon-btn" title="立即刷新" aria-label="立即刷新">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section id="model-bar" class="model-bar" aria-label="子代理模型配置">
+      <label class="model-field">
+        <span class="model-label">全局模型</span>
+        <select id="global-model-select" class="model-select" aria-label="全局子代理模型">
+          <option value="">自动（按调用参数）</option>
+        </select>
+      </label>
+      <label class="model-field">
+        <span class="model-label">本会话模型</span>
+        <select id="session-model-select" class="model-select" aria-label="本会话子代理模型">
+          <option value="">跟随全局</option>
+        </select>
+      </label>
+      <div class="model-meta">
+        <span id="routing-badge" class="routing-badge">检测中</span>
+        <span id="effective-model" class="effective-model">当前生效：自动</span>
+      </div>
+    </section>
+
+    <div id="workspace" class="workspace view-list">
+      <aside id="list-pane" class="list-pane" aria-label="子代理列表">
+        <div id="task-list" class="task-list" role="listbox" aria-label="子代理列表"></div>
+      </aside>
+
+      <main id="detail-pane" class="detail-pane" aria-label="子代理对话内容">
+        <div id="detail-empty" class="empty-state">
+          <div class="empty-icon">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="14" rx="2" />
+              <path d="M8 20h8" />
+              <path d="M12 18v2" />
+              <path d="M8 10h8" />
+              <path d="M8 14h5" />
+            </svg>
+          </div>
+          <div class="empty-title">暂无子代理记录</div>
+          <div id="empty-desc" class="empty-desc">在当前会话中调用 DSH MCP 工具（如 <code>run_agent</code>）后，子代理列表与对话内容会自动显示在这里。</div>
+          <button type="button" id="switch-all-btn" class="secondary-btn hidden">查看全部会话记录</button>
+        </div>
+
+        <div id="detail-content" class="detail-content hidden">
+          <div class="detail-nav">
+            <button type="button" id="back-btn" class="back-btn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6" />
+              </svg>
+              <span>子代理列表</span>
+            </button>
+            <select id="quick-switch" class="quick-switch" aria-label="切换子代理"></select>
+          </div>
+
+          <div id="detail-header" class="detail-header"></div>
+          <div id="conversation-thread" class="conversation-thread"></div>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script src="/app.js?v=1.0.0"></script>
+</body>
+</html>

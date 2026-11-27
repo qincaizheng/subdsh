@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "dsh": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "tools": {
+        "list_models": {
+          "eager": true
+        },
+        "run_agent": {
+          "eager": true
+        },
+        "get_task": {
+          "eager": true
+        },
+        "get_task_events": {
+          "eager": true
+        },
+        "cancel_task": {
+          "eager": true
+        },
+        "list_tasks": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+node_modules/
+work/*
+!work/.gitkeep
+.DS_Store

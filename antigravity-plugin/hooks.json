@@ -1,0 +1,28 @@
+{
+  "dsh-subagents-tracker": {
+    "PreToolUse": [
+      {
+        "matcher": ".*dsh.*run_agent.*|^run_agent$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/track-task.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*(dsh|run_agent|get_task|get_task_events|cancel_task|mcp_tool).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/track-task.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

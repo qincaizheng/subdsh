@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dsh-tasks": {
+      "command": "node",
+      "args": [
+        "/path/to/.dsh/plugins/dsh-task-mcp/releases/1.2.0/node_modules/@qdd/dsh-task-mcp/src/connect.js",
+        "/path/to/.dsh/task-mcp/mcp.sock"
+      ]
+    }
+  }
+}

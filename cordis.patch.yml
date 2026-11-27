@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-task-mcp
+      name: '/path/to/.dsh/plugins/dsh-task-mcp/releases/1.2.0/node_modules/@qdd/dsh-task-mcp/src/plugin.js'
+      config:
+        cwd: /path/to/.dsh/task-mcp/work
+        parallelism: 5

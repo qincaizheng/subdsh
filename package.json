@@ -1,0 +1,26 @@
+{
+  "name": "@qdd/dsh-task-mcp",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/plugin.js",
+  "files": ["src", "cordis.patch.yml"],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "zod": "4.4.3"
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=30000 test/*.test.js",
+    "test:plugin": "node --test --test-timeout=30000 test/antigravity-plugin.test.js",
+    "setup": "node scripts/install.mjs",
+    "plugin:install": "node scripts/install-plugin.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,241 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import { randomBytes } from 'node:crypto'
+import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+async function directory(t) {
+  const d = await mkdtemp('/tmp/dsh-task-')
+  t.after(() => rm(d, { recursive: true, force: true }))
+  return d
+}
+async function host(t, d, mode) {
+  const child = fork(new URL('./host.js', import.meta.url), [d, mode], {
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  })
+  const exited = once(child, 'exit')
+  const seen = new Set()
+  child.on('message', (m) => seen.add(m))
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL')
+    await exited
+  }
+  t.after(stop)
+  const saw = async (m) => {
+    for (let i = 0; i < 500; i++) {
+      if (seen.has('invalid-owner'))
+        throw Error('task agent is not an independent root')
+      if (seen.has(m)) return
+      if (child.exitCode !== null) throw Error('host exited ' + child.exitCode)
+      await delay(10)
+    }
+    throw Error('missing host event ' + m)
+  }
+  await saw('ready')
+  return { child, stop, saw }
+}
+async function client(t, d) {
+  const c = new Client({ name: 'independent-client', version: '1' })
+  await c.connect(
+    new StdioClientTransport({
+      command: 'node',
+      args: [resolve('src/connect.js'), join(d, 'mcp.sock')],
+    }),
+  )
+  t.after(() => c.close())
+  return c
+}
+const raw = (c, name, args) => c.callTool({ name, arguments: args })
+async function call(c, n, a) {
+  const r = await raw(c, n, a)
+  assert.ok(!r.isError, JSON.stringify(r.content))
+  return r.structuredContent
+}
+async function terminal(c, id) {
+  for (let i = 0; i < 300; i++) {
+    const r = await call(c, 'get_task', { taskId: id })
+    if (!['running', 'queued'].includes(r.status)) return r
+    await delay(10)
+  }
+  throw Error('task never settled')
+}
+async function rejected(c, n, a) {
+  let result
+  try {
+    result = await raw(c, n, a)
+  } catch (e) {
+    assert.match(e.message, /argument|param|valid/i)
+    return
+  }
+  assert.ok(result.isError, JSON.stringify(result))
+}
+
+test('submit, poll, disconnect, resume by bearer credential and replay a real DSH turn', async (t) => {
+  const d = await directory(t),
+    h = await host(t, d, 'success'),
+    a = await client(t, d)
+  assert.deepEqual((await a.listTools()).tools.map((t) => t.name).sort(), [
+    'cancel_task',
+    'get_task',
+    'get_task_events',
+    'list_models',
+    'run_agent',
+  ])
+  const catalog = await call(a, 'list_models', {})
+  assert.deepEqual(
+    catalog.models.map((m) => [m.model, m.roles]),
+    [['fixture/role-model', ['coder']]],
+  )
+  await rejected(a, 'run_agent', {
+    role: 'coder',
+    model: 'fixture/native/model',
+    prompt: 'go',
+  })
+  await rejected(a, 'run_agent', {
+    model: 'fixture/native/model',
+    prompt: 'go',
+  })
+  await rejected(a, 'run_agent', { role: 'unknown', prompt: 'go' })
+  await rejected(a, 'run_agent', {
+    role: 'coder',
+    prompt: 'go',
+    model: 'injected',
+  })
+  const { taskId, status } = await call(a, 'run_agent', {
+    model: catalog.models[0].model,
+    prompt: 'go',
+  })
+  assert.equal(status, 'queued')
+  await h.saw('streaming')
+  assert.equal((await call(a, 'get_task', { taskId })).status, 'running')
+  const first = await call(a, 'get_task_events', { taskId, limit: 1 })
+  assert.equal(first.events.length, 1)
+  await a.close()
+  const b = await client(t, d)
+  const wrong = randomBytes(32).toString('base64url')
+  for (const n of ['get_task', 'cancel_task', 'get_task_events'])
+    await rejected(b, n, { taskId: wrong })
+  const next = await call(b, 'get_task_events', {
+    taskId,
+    cursor: first.nextCursor,
+  })
+  assert.ok(next.events.some((e) => e.type === 'tool' && e.name === 'lookup'))
+  assert.ok(
+    next.events.some(
+      (e) => e.type === 'tool' && e.phase === 'finished' && e.name === 'lookup',
+    ),
+  )
+  assert.doesNotMatch(JSON.stringify(next), /private-tool|private-reasoning/)
+  h.child.send('release')
+  const done = await terminal(b, taskId)
+  assert.equal(done.status, 'succeeded')
+  assert.equal(done.result, '任务结果')
+  assert.equal(done.role, 'coder')
+  assert.ok(
+    Date.parse(done.createdAt) <= Date.parse(done.startedAt) &&
+      Date.parse(done.startedAt) <= Date.parse(done.endedAt),
+  )
+  assert.deepEqual(await call(b, 'cancel_task', { taskId }), done)
+  const last = await call(b, 'get_task_events', {
+    taskId,
+    cursor: next.nextCursor,
+  })
+  const all = await call(b, 'get_task_events', { taskId })
+  assert.deepEqual(
+    [...first.events, ...next.events, ...last.events],
+    all.events,
+  )
+  assert.deepEqual(
+    await call(b, 'get_task_events', { taskId, cursor: last.nextCursor }),
+    { events: [], nextCursor: last.nextCursor },
+  )
+})
+test('without the role plugin dispatch uses only the host-advertised provider and model', async (t) => {
+  const d = await directory(t)
+  await host(t, d, 'native')
+  const c = await client(t, d)
+  const { models } = await call(c, 'list_models', {})
+  const model = models.find((m) => m.model === 'fixture/native/model').model
+  await rejected(c, 'run_agent', { model: 'fixture/unlisted', prompt: 'go' })
+  await rejected(c, 'run_agent', { role: 'coder', prompt: 'go' })
+  const { taskId } = await call(c, 'run_agent', { model, prompt: 'go' })
+  const done = await terminal(c, taskId)
+  assert.equal(done.result, 'native/model')
+  assert.equal(done.model, model)
+  assert.equal(done.role, null)
+})
+test('cancel reaches provider; repeated cancel, failure and hard restart preserve terminal truth', async (t) => {
+  const d = await directory(t),
+    h = await host(t, d, 'waiting'),
+    a = await client(t, d),
+    b = await client(t, d)
+  const submit = async (c) =>
+    (await call(c, 'run_agent', { role: 'coder', prompt: 'go' })).taskId
+  const id = await submit(a)
+  await h.saw('streaming')
+  const queued = await submit(a)
+  const neverStarted = await call(b, 'cancel_task', { taskId: queued })
+  assert.equal(neverStarted.status, 'cancelled')
+  assert.equal(neverStarted.startedAt, null)
+  await call(b, 'cancel_task', { taskId: id })
+  await h.saw('aborted')
+  const cancelled = await terminal(b, id)
+  assert.equal(cancelled.status, 'cancelled')
+  assert.deepEqual(await call(a, 'cancel_task', { taskId: id }), cancelled)
+  const orphan = await submit(a)
+  while ((await call(a, 'get_task', { taskId: orphan })).status === 'queued')
+    await delay(5)
+  await h.stop()
+  await host(t, d, 'failure')
+  const c = await client(t, d)
+  const interrupted = await terminal(c, orphan)
+  assert.equal(interrupted.status, 'failed')
+  assert.match(interrupted.error, /interrupt/i)
+  assert.deepEqual(await call(c, 'get_task', { taskId: id }), cancelled)
+  const failed = await terminal(c, await submit(c))
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.error, /max-tokens/)
+  assert.ok(
+    (await call(c, 'get_task_events', { taskId: failed.taskId })).events.some(
+      (e) => e.type === 'error',
+    ),
+  )
+})
+
+test('per-task cwd accepts existing absolute directories and rejects invalid paths', async (t) => {
+  const d = await directory(t)
+  const parentWs = await directory(t)
+  const projectDir = join(parentWs, 'mchero')
+  const missingDir = join(parentWs, 'missing')
+  await mkdir(projectDir, { recursive: true })
+
+  await host(t, d, 'native')
+  const c = await client(t, d)
+  const { models } = await call(c, 'list_models', {})
+  const model = models.find((m) => m.model === 'fixture/native/model').model
+
+  await rejected(c, 'run_agent', {
+    model,
+    cwd: 'relative/path',
+    prompt: 'go',
+  })
+  await rejected(c, 'run_agent', {
+    model,
+    cwd: missingDir,
+    prompt: 'go',
+  })
+
+  const { taskId } = await call(c, 'run_agent', {
+    model,
+    cwd: projectDir,
+    prompt: 'go',
+  })
+  const done = await terminal(c, taskId)
+  assert.equal(done.status, 'succeeded')
+  assert.ok(done.cwd.endsWith('/mchero'))
+})
