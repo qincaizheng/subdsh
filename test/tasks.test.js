@@ -85,6 +85,7 @@ test('submit, poll, disconnect, resume by bearer credential and replay a real DS
     'get_task_events',
     'list_models',
     'run_agent',
+    'wait_task',
   ])
   const catalog = await call(a, 'list_models', {})
   assert.deepEqual(
@@ -357,4 +358,64 @@ test('resumeTaskId reuses persisted DSH session across turns, restarts, queue an
     afterRestartDone.result,
     /^history=turn-one\|turn-two\|.*takeover\|after-restart$/,
   )
+})
+
+test('wait_task supports single wait, parallel mode=any early results, mode=all barrier, and timeout snapshot', async (t) => {
+  const d = await directory(t)
+  const h = await host(t, d, 'resume')
+  const c = await client(t, d)
+
+  // Validation: must specify either taskId or taskIds, not both or neither
+  await rejected(c, 'wait_task', {})
+  const fast0 = await call(c, 'run_agent', { role: 'coder', prompt: 'solo-fast' })
+  await rejected(c, 'wait_task', { taskId: fast0.taskId, taskIds: [fast0.taskId] })
+
+  // 1. Single task wait settles without polling
+  const solo = await call(c, 'wait_task', { taskId: fast0.taskId, timeoutSec: 10 })
+  assert.equal(solo.status, 'succeeded')
+  assert.equal(solo.timedOut, false)
+  assert.equal(solo.result, 'history=solo-fast')
+
+  // 2. Parallel fan-out: slow + fast -> mode="any" returns fast result immediately while slow keeps running
+  const slow = await call(c, 'run_agent', { role: 'coder', prompt: 'slow-batch' })
+  await h.saw('streaming:slow-batch')
+  const fast = await call(c, 'run_agent', { role: 'coder', prompt: 'fast-batch' })
+
+  const early = await call(c, 'wait_task', {
+    taskIds: [slow.taskId, fast.taskId],
+    mode: 'any',
+    timeoutSec: 10,
+  })
+  assert.equal(early.timedOut, false)
+  assert.equal(early.allDone, false)
+  assert.deepEqual(early.completedTaskIds, [fast.taskId])
+  assert.deepEqual(early.pendingTaskIds, [slow.taskId])
+  assert.equal(early.completed[0].result, 'history=fast-batch')
+  assert.equal(early.pending[0].status, 'running')
+
+  // 3. mode="all" timeout returns partial completed + pending with lastEvent
+  const partialTimeout = await call(c, 'wait_task', {
+    taskIds: [slow.taskId, fast.taskId],
+    mode: 'all',
+    timeoutSec: 1,
+  })
+  assert.equal(partialTimeout.timedOut, true)
+  assert.equal(partialTimeout.allDone, false)
+  assert.deepEqual(partialTimeout.completedTaskIds, [fast.taskId])
+  assert.deepEqual(partialTimeout.pendingTaskIds, [slow.taskId])
+  assert.ok(partialTimeout.pending[0].lastEvent)
+
+  // 4. Release slow task -> wait_task on remaining pendingTaskIds finishes cleanly
+  const waitRemaining = call(c, 'wait_task', {
+    taskIds: early.pendingTaskIds,
+    mode: 'all',
+    timeoutSec: 10,
+  })
+  h.child.send('release')
+  const finalBatch = await waitRemaining
+  assert.equal(finalBatch.timedOut, false)
+  assert.equal(finalBatch.allDone, true)
+  assert.deepEqual(finalBatch.completedTaskIds, [slow.taskId])
+  assert.deepEqual(finalBatch.pendingTaskIds, [])
+  assert.equal(finalBatch.completed[0].result, 'history=slow-batch')
 })

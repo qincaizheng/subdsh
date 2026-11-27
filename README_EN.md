@@ -131,8 +131,9 @@ Disconnecting or restarting an external client does **not** interrupt running DS
 | Tool | Source | Arguments | Description |
 | :--- | :--- | :--- | :--- |
 | `list_models` | DSH Host + Wrapper | `{}` | Return routing mode (`role` / `native`), selectable `provider/model` entries, and matching roles. |
-| `run_agent` | DSH Host + Wrapper | `{ prompt, role?, model?, cwd?, resumeTaskId?, onBusy? }` | Submit a task using a role or `model` from `list_models`; for new tasks, the Antigravity plugin automatically forwards the active workspace `cwd`. Pass a prior `resumeTaskId` to continue that subagent's persisted DSH session via `ctx.agents.resume` (inheriting model and `cwd` by default), with `onBusy: "queue"` (default) or `"interrupt"` to control behavior when the subagent is still running. |
-| `get_task` | DSH Host + Wrapper | `{ taskId }` | Fetch `status`, `role` (`null` in native mode), `model` (`provider/model`), `cwd`, `turn`, UTC timestamps, and `result` or `error`. |
+| `run_agent` | DSH Host + Wrapper | `{ prompt, role?, model?, cwd?, resumeTaskId?, onBusy? }` | Non-blocking submission (supports fanning out multiple subagents in parallel in one turn); for new tasks, the Antigravity plugin automatically forwards the active workspace `cwd`. Pass a prior `resumeTaskId` to continue that subagent's persisted DSH session via `ctx.agents.resume`, with `onBusy: "queue"` (default) or `"interrupt"`. |
+| `wait_task` | DSH Host + Wrapper | `{ taskId?, taskIds?, mode?, timeoutSec? }` | Event-driven zero-polling wait tool (default `timeoutSec: 120`, max `150`). Pass `taskId` for a single task or `taskIds` for a parallel batch: `mode: "all"` (default) waits for the whole batch; `mode: "any"` returns as soon as any subagent completes with `completed` results and `pendingTaskIds` for progressive Swarm-style parsing. |
+| `get_task` | DSH Host + Wrapper | `{ taskId }` | Instant status fetch (`status`, `role`, `model`, `cwd`, `turn`, UTC timestamps, and `result` or `error`). |
 | `get_task_events` | DSH Host + Wrapper | `{ taskId, cursor?, limit? }` | Page through incremental step/tool events (`limit` 1–200, default 50). Reuse `nextCursor` on the next poll. |
 | `cancel_task` | DSH Host + Wrapper | `{ taskId }` | Cancel a queued or running task; safe to call repeatedly. |
 | `list_tasks` | Wrapper Only | `{ scope?, conversationId?, status?, limit? }` | Query locally recorded tasks (`"session"` or `"all"`) and refresh active statuses from the DSH host when online. |
@@ -143,22 +144,21 @@ Disconnecting or restarting an external client does **not** interrupt running DS
 // 1. Inspect available models & routing mode
 {"name": "list_models", "arguments": {}}
 
-// 2. Submit task (non-blocking)
-{"name": "run_agent", "arguments": {"model": "provider/model-id", "prompt": "Explain cursor pagination in two sentences without using tools."}}
-// -> {"taskId": "<43-char-base64url>", "status": "queued", "turn": 1}
+// 2. Fan out parallel subagents (non-blocking)
+{"name": "run_agent", "arguments": {"model": "provider/model-id", "prompt": "Analyze edge cases in module A."}}
+{"name": "run_agent", "arguments": {"model": "provider/model-id", "prompt": "Analyze edge cases in module B."}}
+// -> Returns {"taskId": "...", "status": "queued", "turn": 1} immediately
 
-// 2b. Reuse the same subagent session (onBusy: "queue" or "interrupt")
-{"name": "run_agent", "arguments": {"resumeTaskId": "<taskId>", "onBusy": "queue", "prompt": "Now add a short SQL example."}}
-// -> {"taskId": "<new-43-char-base64url>", "status": "queued", "turn": 2, "resumedFromTaskId": "<taskId>"}
+// 2b. Reuse an existing subagent session (onBusy: "queue" or "interrupt")
+{"name": "run_agent", "arguments": {"resumeTaskId": "<taskId1>", "onBusy": "queue", "prompt": "Now add a short SQL example."}}
+// -> {"taskId": "<new-taskId>", "status": "queued", "turn": 2, "resumedFromTaskId": "<taskId1>"}
 
-// 3. Poll progress events incrementally
-{"name": "get_task_events", "arguments": {"taskId": "<taskId>", "cursor": 0, "limit": 50}}
+// 3. Zero-polling batch wait (mode: "all" for full barrier; "any" for early result consumption)
+{"name": "wait_task", "arguments": {"taskIds": ["<taskId1>", "<taskId2>"], "mode": "any", "timeoutSec": 120}}
 
-// 4. Check final status and result
-{"name": "get_task", "arguments": {"taskId": "<taskId>"}}
-
-// 5. Cancel if still queued/running
-{"name": "cancel_task", "arguments": {"taskId": "<taskId>"}}
+// 4. Optional step/tool event log or cancellation
+{"name": "get_task_events", "arguments": {"taskId": "<taskId1>", "cursor": 0, "limit": 50}}
+{"name": "cancel_task", "arguments": {"taskId": "<taskId1>"}}
 ```
 
 ### Task Lifecycle

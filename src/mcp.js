@@ -60,6 +60,23 @@ const tools = new Map([
     ],
   ],
   [
+    'wait_task',
+    [
+      'Wait for one task (taskId) or multiple tasks (taskIds) to reach a terminal status without polling. Returns the task result(s) immediately upon settlement, or current status with timedOut=true when timeoutSec elapses (default 120, max 150).',
+      z
+        .strictObject({
+          taskId: taskIdSchema.optional(),
+          taskIds: z.array(taskIdSchema).min(1).max(20).optional(),
+          mode: z.enum(['all', 'any']).optional(),
+          timeoutSec: z.int().min(1).max(150).optional(),
+        })
+        .refine((a) => Boolean(a.taskId) !== Boolean(a.taskIds), {
+          message: 'Specify either taskId or taskIds',
+        }),
+      (t, a, signal) => t.wait(a, signal),
+    ],
+  ],
+  [
     'cancel_task',
     [
       'Request actual cancellation. Poll get_task until terminal.',
@@ -69,6 +86,7 @@ const tools = new Map([
   ],
 ])
 function connection(tasks, socket) {
+  const connAbort = new AbortController()
   const server = new Server(
     { name: 'dsh-tasks', version: '1.2.0' },
     { capabilities: { tools: {} } },
@@ -86,7 +104,7 @@ function connection(tasks, socket) {
       if (!tool) throw new PublicError('Unknown tool')
       const parsed = tool[1].safeParse(params.arguments)
       if (!parsed.success) throw new PublicError('Invalid tool arguments')
-      const result = await tool[2](tasks, parsed.data)
+      const result = await tool[2](tasks, parsed.data, connAbort.signal)
       return {
         content: [{ type: 'text', text: JSON.stringify(result) }],
         structuredContent: result,
@@ -108,9 +126,10 @@ function connection(tasks, socket) {
       }
     }
   })
-  socket.once('close', () =>
-    server.close().catch((e) => console.error('[task-mcp] disconnect', e.name)),
-  )
+  socket.once('close', () => {
+    connAbort.abort()
+    server.close().catch((e) => console.error('[task-mcp] disconnect', e.name))
+  })
   return server.connect(new StdioServerTransport(socket, socket))
 }
 export async function listen(path, tasks) {

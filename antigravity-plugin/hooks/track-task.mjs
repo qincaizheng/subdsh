@@ -40,7 +40,7 @@ export function detectDshTool(toolCall) {
   }
 
   const lower = rawName.toLowerCase()
-  const known = ['run_agent', 'get_task', 'get_task_events', 'cancel_task']
+  const known = ['run_agent', 'wait_task', 'get_task', 'get_task_events', 'cancel_task']
   let matchedTool = null
   for (const candidate of known) {
     if (lower === candidate) {
@@ -204,6 +204,27 @@ export function processHookPayload(payload, dataDir = resolveDataDir()) {
         }
       }
       return { bound: false }
+    }
+
+    if (detected.tool === 'wait_task' && Array.isArray(detected.args.taskIds)) {
+      let boundAny = false
+      let firstBound = null
+      for (const rawId of detected.args.taskIds) {
+        const tid = String(rawId || '').trim()
+        if (TASK_ID_RE.test(tid)) {
+          const ok = store.bindConversationByTaskId(
+            tid,
+            conversationId,
+            toolCallId,
+            workspacePath,
+          )
+          if (ok) {
+            boundAny = true
+            if (!firstBound) firstBound = tid
+          }
+        }
+      }
+      return { bound: boundAny, taskId: firstBound, via: 'arg' }
     }
 
     const argTaskId = String(detected.args.taskId || '').trim()

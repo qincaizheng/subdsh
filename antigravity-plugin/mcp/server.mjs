@@ -83,6 +83,27 @@ const TOOLS = [
     },
   },
   {
+    name: 'wait_task',
+    description:
+      'Wait for one task (taskId) or a parallel batch of tasks (taskIds) to finish without repetitive polling. Use mode="all" (default) to collect the whole batch in one call, or mode="any" to return as soon as any task completes so you can parse early results while the rest keep running (check completed and pendingTaskIds). Defaults to timeoutSec=120 (max 150).',
+    inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' },
+        taskIds: {
+          type: 'array',
+          items: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' },
+          minItems: 1,
+          maxItems: 20,
+        },
+        mode: { type: 'string', enum: ['all', 'any'] },
+        timeoutSec: { type: 'integer', minimum: 1, maximum: 150 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'cancel_task',
     description:
       'Request cancellation of a queued or running DSH subagent task. Poll get_task until terminal.',
@@ -318,6 +339,107 @@ async function handleToolCall(name, args = {}) {
       return formatUpstreamResult(res)
     }
 
+    case 'wait_task': {
+      const hasSingle = typeof args.taskId === 'string' && args.taskId.trim()
+      const hasBatch = Array.isArray(args.taskIds) && args.taskIds.length > 0
+      if (Boolean(hasSingle) === Boolean(hasBatch)) {
+        return toolError('Invalid arguments: specify either taskId or taskIds')
+      }
+      const mode =
+        args.mode === undefined
+          ? 'all'
+          : args.mode === 'all' || args.mode === 'any'
+            ? args.mode
+            : null
+      if (!mode) {
+        return toolError('Invalid arguments: mode must be "all" or "any"')
+      }
+      const timeoutSec =
+        args.timeoutSec === undefined ? 120 : Number(args.timeoutSec)
+      if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > 150) {
+        return toolError(
+          'Invalid arguments: timeoutSec must be an integer between 1 and 150',
+        )
+      }
+
+      const forwardArgs = {
+        ...(hasSingle ? { taskId: args.taskId.trim() } : { taskIds: args.taskIds }),
+        mode,
+        timeoutSec,
+      }
+
+      let res = await client.callTool(
+        'wait_task',
+        forwardArgs,
+        (timeoutSec + 15) * 1000,
+      )
+
+      // Graceful fallback for older DSH hosts that do not expose wait_task yet.
+      if (res.isError && /Unknown tool/i.test(res.text || '')) {
+        const ids = hasSingle
+          ? [args.taskId.trim()]
+          : [...new Set(args.taskIds)]
+        const deadline = Date.now() + timeoutSec * 1000
+        let rows = []
+        let satisfied = false
+        while (true) {
+          rows = []
+          for (const tid of ids) {
+            const r = await client.callTool('get_task', { taskId: tid }, 5000)
+            if (r.isError || !r.structuredContent?.taskId) {
+              return formatUpstreamResult(r)
+            }
+            rows.push(r.structuredContent)
+          }
+          satisfied =
+            mode === 'any'
+              ? rows.some((t) => isTerminalStatus(t.status))
+              : rows.every((t) => isTerminalStatus(t.status))
+          if (satisfied || Date.now() >= deadline) break
+          await new Promise((r) =>
+            setTimeout(r, Math.min(500, Math.max(50, deadline - Date.now()))),
+          )
+        }
+        const timedOut = !satisfied
+        let payload
+        if (hasSingle) {
+          payload = { ...rows[0], timedOut }
+        } else {
+          const completed = rows.filter((t) => isTerminalStatus(t.status))
+          const pending = rows.filter((t) => !isTerminalStatus(t.status))
+          payload = {
+            tasks: rows,
+            completed,
+            pending,
+            completedTaskIds: completed.map((t) => t.taskId),
+            pendingTaskIds: pending.map((t) => t.taskId),
+            allDone: pending.length === 0,
+            timedOut,
+          }
+        }
+        res = {
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        }
+      }
+
+      if (!res.isError && res.structuredContent) {
+        try {
+          if (res.structuredContent.taskId) {
+            store.upsertTaskState(res.structuredContent)
+          } else if (Array.isArray(res.structuredContent.tasks)) {
+            for (const item of res.structuredContent.tasks) {
+              if (item?.taskId) store.upsertTaskState(item)
+            }
+          }
+        } catch (err) {
+          console.error('[dsh-subagents-mcp] failed to persist wait_task:', err.message)
+        }
+      }
+      return formatUpstreamResult(res)
+    }
+
     case 'cancel_task': {
       const res = await client.callTool('cancel_task', args)
       if (!res.isError && res.structuredContent?.taskId) {
@@ -439,7 +561,7 @@ async function handleMessage(msg) {
 }
 
 let stdinBuffer = ''
-let chain = Promise.resolve()
+const inFlight = new Set()
 
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
@@ -457,9 +579,14 @@ process.stdin.on('data', (chunk) => {
         idx = stdinBuffer.indexOf('\n')
         continue
       }
-      chain = chain.then(() => handleMessage(parsed)).catch((err) => {
-        console.error('[dsh-subagents-mcp] dispatch error:', err.message)
-      })
+      const p = handleMessage(parsed)
+        .catch((err) => {
+          console.error('[dsh-subagents-mcp] dispatch error:', err.message)
+        })
+        .finally(() => {
+          inFlight.delete(p)
+        })
+      inFlight.add(p)
     }
     idx = stdinBuffer.indexOf('\n')
   }
@@ -476,7 +603,7 @@ function shutdown() {
 }
 
 process.stdin.on('end', () => {
-  chain.finally(shutdown)
+  Promise.allSettled([...inFlight]).finally(shutdown)
 })
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)

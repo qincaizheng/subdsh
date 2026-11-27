@@ -182,6 +182,15 @@ export class TaskStore {
       nextCursor: rows.at(-1)?.seq ?? cursor,
     }
   }
+  lastEvent(taskId) {
+    const key = digest(taskId)
+    const row = this.db
+      .prepare(
+        'SELECT seq,body FROM events WHERE key=? ORDER BY seq DESC LIMIT 1',
+      )
+      .get(key)
+    return row ? { seq: row.seq, ...JSON.parse(row.body) } : null
+  }
   close() {
     this.db.close()
   }

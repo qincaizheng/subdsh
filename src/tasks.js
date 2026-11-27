@@ -1,12 +1,34 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { digest, PublicError } from './store.js'
 
+const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled'])
+
 export class Tasks {
   pending = new Map()
   active = new Map()
+  waiters = new Map()
   stopping = false
   constructor(store, runtime, parallelism) {
     Object.assign(this, { store, runtime, parallelism })
+  }
+  notifySettled(key) {
+    const set = this.waiters.get(key)
+    if (!set || set.size === 0) return
+    for (const wake of [...set]) wake()
+  }
+  addWaiter(key, wake) {
+    let set = this.waiters.get(key)
+    if (!set) {
+      set = new Set()
+      this.waiters.set(key, set)
+    }
+    set.add(wake)
+  }
+  removeWaiter(key, wake) {
+    const set = this.waiters.get(key)
+    if (!set) return
+    set.delete(wake)
+    if (set.size === 0) this.waiters.delete(key)
   }
   async run({
     role: requestedRole,
@@ -79,6 +101,7 @@ export class Tasks {
         if (oldJob.sessionId === sessionId) {
           this.pending.delete(oldKey)
           this.store.end(oldKey, 'cancelled')
+          this.notifySettled(oldKey)
         }
       }
       for (const handle of this.active.values()) {
@@ -170,29 +193,142 @@ export class Tasks {
     else if (signal.aborted) this.store.end(key, 'cancelled')
     else if (error) this.store.end(key, 'failed', null, error)
     else this.store.end(key, 'succeeded', result)
+    this.notifySettled(key)
+  }
+  async wait({ taskId, taskIds, mode = 'all', timeoutSec = 120 }, signal) {
+    const single = Boolean(taskId)
+    const ids = single ? [taskId] : [...new Set(taskIds)]
+    const keys = ids.map((id) => digest(id))
+    const readAll = () => ids.map((id) => this.store.get(id))
+
+    const isSatisfied = (rows) =>
+      mode === 'any'
+        ? rows.some((r) => TERMINAL_STATUSES.has(r.status))
+        : rows.every((r) => TERMINAL_STATUSES.has(r.status))
+
+    const format = (rows, timedOut) => {
+      if (single) {
+        const task = rows[0]
+        const lastEvent =
+          timedOut && !TERMINAL_STATUSES.has(task.status)
+            ? this.store.lastEvent(task.taskId)
+            : null
+        return {
+          ...task,
+          timedOut,
+          ...(lastEvent ? { lastEvent } : {}),
+        }
+      }
+      const completed = []
+      const pending = []
+      const completedTaskIds = []
+      const pendingTaskIds = []
+      const enriched = rows.map((task) => {
+        if (TERMINAL_STATUSES.has(task.status)) {
+          completed.push(task)
+          completedTaskIds.push(task.taskId)
+          return task
+        }
+        const lastEvent = this.store.lastEvent(task.taskId)
+        const pendingItem = lastEvent ? { ...task, lastEvent } : task
+        pending.push(pendingItem)
+        pendingTaskIds.push(task.taskId)
+        return pendingItem
+      })
+      return {
+        tasks: enriched,
+        completed,
+        pending,
+        completedTaskIds,
+        pendingTaskIds,
+        allDone: pending.length === 0,
+        timedOut,
+      }
+    }
+
+    const rows = readAll()
+    if (isSatisfied(rows) || this.stopping) {
+      return format(rows, false)
+    }
+
+    return await new Promise((resolve, reject) => {
+      let finished = false
+      const cleanup = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        for (const k of keys) this.removeWaiter(k, onWake)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onWake = () => {
+        if (finished) return
+        try {
+          const current = readAll()
+          if (isSatisfied(current) || this.stopping) {
+            cleanup()
+            resolve(format(current, false))
+          }
+        } catch (err) {
+          cleanup()
+          reject(err)
+        }
+      }
+      const onAbort = () => {
+        cleanup()
+        reject(new PublicError('Wait cancelled'))
+      }
+      const timer = setTimeout(() => {
+        if (finished) return
+        try {
+          const current = readAll()
+          const satisfied = isSatisfied(current)
+          cleanup()
+          resolve(format(current, !satisfied))
+        } catch (err) {
+          cleanup()
+          reject(err)
+        }
+      }, timeoutSec * 1000)
+
+      for (const k of keys) this.addWaiter(k, onWake)
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      onWake()
+    })
   }
   cancel(taskId) {
     const task = this.store.get(taskId),
       key = digest(taskId)
-    if (this.pending.delete(key)) this.store.end(key, 'cancelled')
-    else if (task.status === 'running') this.active.get(key).controller.abort()
+    if (this.pending.delete(key)) {
+      this.store.end(key, 'cancelled')
+      this.notifySettled(key)
+    } else if (task.status === 'running') {
+      this.active.get(key).controller.abort()
+    }
     return this.store.get(taskId)
   }
   async close() {
     this.stopping = true
-    for (const key of this.pending.keys())
+    for (const key of this.pending.keys()) {
       this.store.end(
         key,
         'failed',
         null,
         'DSH service interrupted before task completion',
       )
+      this.notifySettled(key)
+    }
     this.pending.clear()
     const handles = [...this.active.values()]
     for (const h of handles) h.controller.abort()
     try {
       await Promise.all(handles.map((h) => h.done))
     } finally {
+      for (const key of [...this.waiters.keys()]) this.notifySettled(key)
+      this.waiters.clear()
       this.store.close()
     }
   }

@@ -233,6 +233,11 @@ function createMockDshHost(
                     structuredContent: res,
                   })
                 }
+              } else {
+                reply({
+                  isError: true,
+                  content: [{ type: 'text', text: 'Unknown tool' }],
+                })
               }
             }
           }
@@ -396,7 +401,15 @@ test('MCP wrapper proxies DSH tools, persists prompts/state, and handles offline
   const listed = await rpc.request('tools/list')
   assert.deepEqual(
     listed.tools.map((tool) => tool.name).sort(),
-    ['cancel_task', 'get_task', 'get_task_events', 'list_models', 'list_tasks', 'run_agent'],
+    [
+      'cancel_task',
+      'get_task',
+      'get_task_events',
+      'list_models',
+      'list_tasks',
+      'run_agent',
+      'wait_task',
+    ],
   )
 
   const catalog=await rpc.request('tools/call',{name:'list_models',arguments:{}});const model=catalog.structuredContent.models[0].model
@@ -1432,4 +1445,88 @@ test('Tasks scheduler enforces per-session queue & interrupt semantics with unit
     executions.find((e) => e.prompt === 'interrupt-winner').sessionId,
     sessionA,
   )
+})
+
+test('MCP wrapper wait_task supports parallel batch mode=any/all, does not block concurrent RPCs, and falls back on legacy hosts', async (t) => {
+  const dir = await makeTempDir(t)
+  const dataDir = join(dir, 'data')
+  const socketPath = join(dir, 'mcp.sock')
+  const host = createMockDshHost(socketPath)
+  await host.start()
+  t.after(() => host.stop())
+
+  const serverProc = spawn(
+    process.execPath,
+    [
+      join(PLUGIN_ROOT, 'mcp', 'server.mjs'),
+      `--data-dir=${dataDir}`,
+      `--socket=${socketPath}`,
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  t.after(() => serverProc.kill('SIGTERM'))
+  const rpc = createStdioRpcClient(serverProc)
+  await rpc.request('initialize', {
+    protocolVersion: '2025-03-26',
+    capabilities: {},
+    clientInfo: { name: 'test', version: '1.0' },
+  })
+  rpc.notify('notifications/initialized', {})
+
+  // Submit two tasks in parallel (mock host does not implement wait_task -> tests legacy fallback + non-blocking RPC)
+  const [r1, r2] = await Promise.all([
+    rpc.request('tools/call', {
+      name: 'run_agent',
+      arguments: { role: 'coder', prompt: 'batch-1' },
+    }),
+    rpc.request('tools/call', {
+      name: 'run_agent',
+      arguments: { role: 'coder', prompt: 'batch-2' },
+    }),
+  ])
+  const id1 = r1.structuredContent.taskId
+  const id2 = r2.structuredContent.taskId
+
+  // Start wait_task(mode="any") while both are queued
+  const waitAnyPromise = rpc.request('tools/call', {
+    name: 'wait_task',
+    arguments: { taskIds: [id1, id2], mode: 'any', timeoutSec: 5 },
+  })
+
+  // Concurrent ping must NOT be blocked while wait_task is in flight
+  const pingRes = await rpc.request('ping', {})
+  assert.deepEqual(pingRes, {})
+
+  // Complete task 2 early -> wait_task(mode="any") returns immediately with task 2 result & id1 pending
+  const row2 = host.tasks.get(id2)
+  row2.status = 'succeeded'
+  row2.result = 'early-answer-2'
+  row2.endedAt = new Date().toISOString()
+
+  const anyRes = await waitAnyPromise
+  assert.ok(!anyRes.isError, JSON.stringify(anyRes))
+  assert.equal(anyRes.structuredContent.allDone, false)
+  assert.deepEqual(anyRes.structuredContent.completedTaskIds, [id2])
+  assert.deepEqual(anyRes.structuredContent.pendingTaskIds, [id1])
+  assert.equal(anyRes.structuredContent.completed[0].result, 'early-answer-2')
+
+  // Complete task 1 -> wait_task(mode="all") collects final result and persists into PluginTaskStore
+  const row1 = host.tasks.get(id1)
+  row1.status = 'succeeded'
+  row1.result = 'final-answer-1'
+  row1.endedAt = new Date().toISOString()
+
+  const allRes = await rpc.request('tools/call', {
+    name: 'wait_task',
+    arguments: { taskIds: [id1, id2], mode: 'all', timeoutSec: 5 },
+  })
+  assert.ok(!allRes.isError, JSON.stringify(allRes))
+  assert.equal(allRes.structuredContent.allDone, true)
+  assert.equal(allRes.structuredContent.timedOut, false)
+  assert.deepEqual(allRes.structuredContent.completedTaskIds, [id1, id2])
+
+  const verifyStore = new PluginTaskStore(dataDir)
+  t.after(() => verifyStore.close())
+  assert.equal(verifyStore.getTask(id1).result, 'final-answer-1')
+  assert.equal(verifyStore.getTask(id2).result, 'early-answer-2')
 })
