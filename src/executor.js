@@ -45,75 +45,107 @@ export async function executor(ctx, cwd, profileManifest) {
       }
       return real
     },
-    async execute({ prompt, route, cwd: taskCwd }, signal, emit) {
+    async execute(
+      { prompt, route, cwd: taskCwd, sessionId, resume = false },
+      signal,
+      emit,
+      onSessionReady,
+    ) {
       const presets = ctx.get('agentPresets')
       const preset = presets && (await presets.resolve()).id
       signal.throwIfAborted()
+      const sid = sessionId || 'task-run-' + randomUUID()
+      if (resume && !ctx.get('sessionPersistence')) {
+        throw new PublicError(
+          'DSH session persistence is not enabled; cannot resume subagent',
+        )
+      }
       const output = new sub.AssistantOutputFold()
       const calls = new Map()
       let reason,
         driverFailed = false
-      const handle = await stage('create task agent', () =>
-        ctx.agents.create({
-          sessionId: 'task-run-' + randomUUID(),
-          signal,
-          agentOptions: route,
-          meta: {
-            cwd: taskCwd ?? cwd,
-            ...(preset ? { agentPreset: preset } : {}),
-          },
-          async setup(scope, agent) {
-            if (preset) await presets.mount(scope, preset)
-            // No parent overrides or one-shot grants. Preserve the profile's sandbox;
-            // unattended tasks cannot grant approval to themselves.
-            if (scope.get('approval'))
-              sub.appendDelegatedPolicyOverrides(agent.session, {
-                approvalPolicy: 'never',
+      const attachListeners = (scope, agent) => {
+        const toolName = (n) =>
+          typeof n === 'string' && scope.tools.get(n, agent) ? n : 'unknown'
+        scope.on('agent/error', ({ agent: subject }) => {
+          if (subject === agent) driverFailed = true
+        })
+        scope.on('session/event', (session, event) => {
+          if (session !== agent.session) return
+          const d = event.data
+          output.push(event)
+          switch (event.type) {
+            case 'step/start':
+              emit({
+                type: 'progress',
+                message: 'Model step started',
+                step: d.step,
               })
-            const toolName = (n) =>
-              typeof n === 'string' && scope.tools.get(n, agent) ? n : 'unknown'
-            scope.on('agent/error', ({ agent: subject }) => {
-              if (subject === agent) driverFailed = true
-            })
-            scope.on('session/event', (session, event) => {
-              if (session !== agent.session) return
-              const d = event.data
-              output.push(event)
-              switch (event.type) {
-                case 'step/start':
-                  emit({
-                    type: 'progress',
-                    message: 'Model step started',
-                    step: d.step,
-                  })
-                  break
-                case 'tool/call': {
-                  const name = toolName(d.name)
-                  calls.set(d.callId, name)
-                  emit({ type: 'tool', phase: 'started', name })
-                  break
+              break
+            case 'tool/call': {
+              const name = toolName(d.name)
+              calls.set(d.callId, name)
+              emit({ type: 'tool', phase: 'started', name })
+              break
+            }
+            case 'tool/result': {
+              const name = calls.get(d.message.toolCallId) ?? 'unknown'
+              calls.delete(d.message.toolCallId)
+              emit({
+                type: d.message.isError ? 'error' : 'tool',
+                phase: 'finished',
+                name,
+                message: d.message.isError ? 'Tool failed' : 'Tool completed',
+              })
+              break
+            }
+            case 'turn/end':
+              reason = d.reason
+              break
+          }
+        })
+      }
+      const handle = resume
+        ? await stage('resume task agent', () =>
+            ctx.agents.resume({
+              resumeSessionId: sid,
+              signal,
+              agentOptions: route,
+              async setup(scope, agent) {
+                const activePreset = agent.session.header.agentPreset ?? preset
+                if (activePreset && presets)
+                  await presets.mount(scope, activePreset)
+                // Delegated policy overrides were persisted during initial creation and
+                // replayed on resume. Sync model selection if route changed.
+                if (route?.provider && route?.model && agent.model?.select) {
+                  agent.model.select(route)
                 }
-                case 'tool/result': {
-                  const name = calls.get(d.message.toolCallId) ?? 'unknown'
-                  calls.delete(d.message.toolCallId)
-                  emit({
-                    type: d.message.isError ? 'error' : 'tool',
-                    phase: 'finished',
-                    name,
-                    message: d.message.isError
-                      ? 'Tool failed'
-                      : 'Tool completed',
+                attachListeners(scope, agent)
+              },
+            }),
+          )
+        : await stage('create task agent', () =>
+            ctx.agents.create({
+              sessionId: sid,
+              signal,
+              agentOptions: route,
+              meta: {
+                cwd: taskCwd ?? cwd,
+                ...(preset ? { agentPreset: preset } : {}),
+              },
+              async setup(scope, agent) {
+                if (preset) await presets.mount(scope, preset)
+                // No parent overrides or one-shot grants. Preserve the profile's sandbox;
+                // unattended tasks cannot grant approval to themselves.
+                if (scope.get('approval'))
+                  sub.appendDelegatedPolicyOverrides(agent.session, {
+                    approvalPolicy: 'never',
                   })
-                  break
-                }
-                case 'turn/end':
-                  reason = d.reason
-                  break
-              }
-            })
-          },
-        }),
-      )
+                attachListeners(scope, agent)
+              },
+            }),
+          )
+      if (!resume) onSessionReady?.()
       const { agent } = handle
       const descendants = ctx.get('subagents')
       let draining

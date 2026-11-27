@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { PluginTaskStore, resolveDataDir } from '../shared/store.mjs'
 
 const TASK_ID_RE = /^[A-Za-z0-9_-]{43}$/
-const TASK_ID_IN_TEXT_RE = /"?taskId"?\s*:\s*\\?"([A-Za-z0-9_-]{43})\\?"/g
+const TASK_ID_IN_TEXT_RE = /(?<![A-Za-z0-9_])(?:\\?")?taskId(?:\\?")?\s*:\s*\\?"([A-Za-z0-9_-]{43})\\?"/g
 
 function parseMaybeJson(val) {
   if (typeof val !== 'string') return val

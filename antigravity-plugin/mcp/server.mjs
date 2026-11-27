@@ -37,7 +37,7 @@ const TOOLS = [
   {
     name: 'run_agent',
     description:
-      'Preferred subagent dispatcher: submit independent coding, research, analysis, or review work using a role or a model from list_models, automatically forwarding the active workspace cwd (or explicit cwd). Returns taskId immediately.',
+      'Preferred subagent dispatcher: submit independent coding, research, analysis, or review work using a role or a model from list_models, automatically forwarding the active workspace cwd (or explicit cwd). Pass resumeTaskId to continue an existing subagent session with its prior context, and onBusy ("queue" or "interrupt", default "queue") to either wait for or interrupt a currently running turn on that subagent. Returns taskId immediately.',
     inputSchema: {
       $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
@@ -45,6 +45,8 @@ const TOOLS = [
         role: { type: 'string', minLength: 1 },
         model: { type: 'string', minLength: 1 },
         cwd: { type: 'string', minLength: 1 },
+        resumeTaskId: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' },
+        onBusy: { type: 'string', enum: ['queue', 'interrupt'] },
         prompt: { type: 'string', minLength: 1 },
       },
       required: ['prompt'],
@@ -183,17 +185,38 @@ async function handleToolCall(name, args = {}) {
       if (typeof args.prompt !== 'string' || !args.prompt.trim()) {
         return toolError('Invalid arguments: non-empty prompt is required')
       }
+      const resumeTaskId =
+        typeof args.resumeTaskId === 'string' && args.resumeTaskId.trim()
+          ? args.resumeTaskId.trim()
+          : ''
+      if (resumeTaskId && !/^[A-Za-z0-9_-]{43}$/.test(resumeTaskId)) {
+        return toolError('Invalid arguments: resumeTaskId must be a valid taskId')
+      }
+      const onBusy =
+        typeof args.onBusy === 'string' && args.onBusy.trim()
+          ? args.onBusy.trim()
+          : ''
+      if (onBusy && onBusy !== 'queue' && onBusy !== 'interrupt') {
+        return toolError('Invalid arguments: onBusy must be "queue" or "interrupt"')
+      }
+      if (onBusy && !resumeTaskId) {
+        return toolError('Invalid arguments: onBusy requires resumeTaskId')
+      }
+
       const pending = store.consumePendingRun(args.prompt)
+      const parentTask = resumeTaskId ? store.getTask(resumeTaskId) : null
       const sessionPref = pending?.conversationId
         ? store.getModelPreference(pending.conversationId)
         : null
       const globalPref = store.getModelPreference(GLOBAL_PREF_SCOPE)
-      const effectivePref = sessionPref || globalPref
+      const effectivePref = resumeTaskId ? null : sessionPref || globalPref
 
       const explicitCwd =
         typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : ''
       const autoCwd =
-        !explicitCwd && pending?.workspacePath ? pending.workspacePath : ''
+        !resumeTaskId && !explicitCwd && pending?.workspacePath
+          ? pending.workspacePath
+          : ''
       const effectiveCwd = explicitCwd || autoCwd
 
       const baseArgs = effectivePref?.model
@@ -206,6 +229,8 @@ async function handleToolCall(name, args = {}) {
             prompt: args.prompt,
             ...(args.role ? { role: args.role } : {}),
             ...(args.model ? { model: args.model } : {}),
+            ...(resumeTaskId ? { resumeTaskId } : {}),
+            ...(onBusy ? { onBusy } : {}),
           }
 
       let forwardArgs = {
@@ -218,6 +243,7 @@ async function handleToolCall(name, args = {}) {
         res.isError &&
         autoCwd &&
         !explicitCwd &&
+        !resumeTaskId &&
         /Invalid tool arguments/i.test(res.text || '')
       ) {
         forwardArgs = baseArgs
@@ -234,15 +260,28 @@ async function handleToolCall(name, args = {}) {
       }
       if (!res.isError && res.structuredContent?.taskId) {
         try {
+          const turnNumber =
+            Number(res.structuredContent.turn) ||
+            (parentTask ? (parentTask.turnNumber || 1) + 1 : 1)
           store.recordSubmitted({
             taskId: res.structuredContent.taskId,
-            role: forwardArgs.role ?? '',
-            model: forwardArgs.model ?? '',
+            role: forwardArgs.role ?? parentTask?.role ?? '',
+            model: forwardArgs.model ?? parentTask?.model ?? '',
             prompt: args.prompt,
             status: res.structuredContent.status ?? 'queued',
-            conversationId: pending?.conversationId || null,
+            conversationId:
+              pending?.conversationId || parentTask?.conversationId || null,
             toolCallId: pending?.toolCallId || null,
-            workspacePath: forwardArgs.cwd || pending?.workspacePath || null,
+            workspacePath:
+              forwardArgs.cwd ||
+              parentTask?.workspacePath ||
+              pending?.workspacePath ||
+              null,
+            resumedFromTaskId: resumeTaskId || null,
+            rootTaskId: resumeTaskId
+              ? parentTask?.rootTaskId || resumeTaskId
+              : res.structuredContent.taskId,
+            turnNumber,
           })
         } catch (err) {
           console.error('[dsh-subagents-mcp] failed to persist run_agent:', err.message)

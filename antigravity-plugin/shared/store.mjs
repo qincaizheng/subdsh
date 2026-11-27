@@ -45,6 +45,9 @@ function mapTaskSummary(row) {
     taskId: row.task_id,
     conversationId: row.conversation_id || '',
     workspacePath: row.workspace_path || '',
+    resumedFromTaskId: row.resumed_from_task_id || '',
+    rootTaskId: row.root_task_id || row.task_id,
+    turnNumber: Number(row.turn_number) || 1,
     role: row.role || '',
     model: row.model || '',
     prompt: row.prompt ?? '',
@@ -77,6 +80,9 @@ export class PluginTaskStore {
         conversation_id TEXT,
         tool_call_id TEXT,
         workspace_path TEXT,
+        resumed_from_task_id TEXT,
+        root_task_id TEXT,
+        turn_number INTEGER NOT NULL DEFAULT 1,
         role TEXT NOT NULL DEFAULT '',
         model TEXT NOT NULL DEFAULT '',
         prompt TEXT NOT NULL DEFAULT '',
@@ -126,6 +132,17 @@ export class PluginTaskStore {
       if (!cols.has('prompt_hash')) {
         this.db.exec(
           "ALTER TABLE tasks ADD COLUMN prompt_hash TEXT NOT NULL DEFAULT ''",
+        )
+      }
+      if (!cols.has('resumed_from_task_id')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN resumed_from_task_id TEXT')
+      }
+      if (!cols.has('root_task_id')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN root_task_id TEXT')
+      }
+      if (!cols.has('turn_number')) {
+        this.db.exec(
+          'ALTER TABLE tasks ADD COLUMN turn_number INTEGER NOT NULL DEFAULT 1',
         )
       }
       this.db.exec(`
@@ -256,10 +273,17 @@ export class PluginTaskStore {
     conversationId = null,
     toolCallId = null,
     workspacePath = null,
+    resumedFromTaskId = null,
+    rootTaskId = null,
+    turnNumber = 1,
   }) {
     const nowMs = Date.now()
     const cleanRole = role ?? ''
     const cleanModel = model ?? ''
+    const cleanTurn =
+      Number.isInteger(Number(turnNumber)) && Number(turnNumber) > 0
+        ? Number(turnNumber)
+        : 1
     const hash = payloadHash(cleanRole, prompt)
     const pHash = promptHash(prompt)
     this.tx(() => {
@@ -267,9 +291,10 @@ export class PluginTaskStore {
         .prepare(
           `INSERT INTO tasks(
             task_id, conversation_id, tool_call_id, workspace_path,
+            resumed_from_task_id, root_task_id, turn_number,
             role, model, prompt, payload_hash, prompt_hash, status, created_at,
             created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(task_id) DO UPDATE SET
             role = CASE WHEN tasks.role = '' THEN excluded.role ELSE tasks.role END,
             model = CASE WHEN tasks.model = '' THEN excluded.model ELSE tasks.model END,
@@ -279,6 +304,9 @@ export class PluginTaskStore {
             conversation_id = COALESCE(NULLIF(tasks.conversation_id, ''), excluded.conversation_id),
             tool_call_id = COALESCE(NULLIF(tasks.tool_call_id, ''), excluded.tool_call_id),
             workspace_path = COALESCE(NULLIF(tasks.workspace_path, ''), excluded.workspace_path),
+            resumed_from_task_id = COALESCE(NULLIF(tasks.resumed_from_task_id, ''), excluded.resumed_from_task_id),
+            root_task_id = COALESCE(NULLIF(tasks.root_task_id, ''), excluded.root_task_id),
+            turn_number = MAX(tasks.turn_number, excluded.turn_number),
             updated_at_ms = excluded.updated_at_ms`,
         )
         .run(
@@ -286,6 +314,9 @@ export class PluginTaskStore {
           conversationId || null,
           toolCallId || null,
           workspacePath || null,
+          resumedFromTaskId || null,
+          rootTaskId || taskId,
+          cleanTurn,
           cleanRole,
           cleanModel,
           prompt ?? '',
@@ -416,17 +447,22 @@ export class PluginTaskStore {
     const roleVal = task.role ?? ''
     const modelVal = task.model ?? ''
     const cwdVal = typeof task.cwd === 'string' ? task.cwd : null
+    const turnVal =
+      Number.isInteger(Number(task.turn)) && Number(task.turn) > 0
+        ? Number(task.turn)
+        : 1
     this.tx(() => {
       this.db
         .prepare(
           `INSERT INTO tasks(
-            task_id, role, model, workspace_path, status, created_at, started_at, ended_at,
+            task_id, role, model, workspace_path, turn_number, status, created_at, started_at, ended_at,
             result, error, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(task_id) DO UPDATE SET
             role = CASE WHEN excluded.role != '' THEN excluded.role ELSE tasks.role END,
             model = CASE WHEN excluded.model != '' THEN excluded.model ELSE tasks.model END,
             workspace_path = COALESCE(NULLIF(excluded.workspace_path, ''), tasks.workspace_path),
+            turn_number = MAX(tasks.turn_number, excluded.turn_number),
             status = excluded.status,
             created_at = excluded.created_at,
             started_at = excluded.started_at,
@@ -440,6 +476,7 @@ export class PluginTaskStore {
           roleVal,
           modelVal,
           cwdVal,
+          turnVal,
           task.status ?? 'queued',
           task.createdAt ?? new Date().toISOString(),
           task.startedAt ?? null,

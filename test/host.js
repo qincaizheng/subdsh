@@ -16,6 +16,8 @@ const { LlmAdapter } = await import(req.resolve('@deepseek-ai/dsh-llm'))
 const load = async (name) => import(req.resolve('@deepseek-ai/dsh-' + name))
 const { defineTool } = await load('tools')
 const ctx = new Context()
+const modeArg = process.argv[3]
+const isResumeMode = modeArg === 'resume'
 for (const key of [
   'llm',
   'session',
@@ -31,6 +33,15 @@ for (const key of [
     mod.default ?? mod,
     key === 'agent-loop' ? { agents: [] } : {},
   )
+}
+if (isResumeMode) {
+  const jsonlPath = process.env.DSH_TEST_MANIFEST
+    ? req.resolve('@deepseek-ai/dsh-session-persistence-jsonl')
+    : resolve(kit, '../../session/session-persistence-jsonl/lib/index.js')
+  const persistenceMod = await import(jsonlPath)
+  await ctx.plugin(persistenceMod.default ?? persistenceMod, {
+    root: join(process.argv[2], 'sessions'),
+  })
 }
 if (process.env.DSH_TEST_MANIFEST)
   await ctx.plugin((await load('subagent')).default)
@@ -114,6 +125,32 @@ class Script extends LlmAdapter {
     if (opts.model !== (native ? 'native/model' : 'role-model'))
       throw Error('unexpected model')
     const mode = process.argv[3]
+    if (mode === 'resume') {
+      const userTexts = (opts.messages ?? [])
+        .filter((m) => m.role === 'user')
+        .map((m) =>
+          (m.content ?? [])
+            .filter((b) => b.type === 'text')
+            .map((b) => b.text)
+            .join(''),
+        )
+      const latest = userTexts.at(-1) ?? ''
+      if (latest.startsWith('slow')) {
+        process.send('streaming:' + latest)
+        try {
+          await once(process, 'message', { signal: opts.signal })
+        } catch (err) {
+          if (opts.signal.aborted) process.send('aborted:' + latest)
+          throw err
+        }
+      }
+      const text = 'history=' + userTexts.join('|')
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
     if (mode === 'success' && !calls++) {
       const block = {
         type: 'tool-call',
@@ -159,7 +196,7 @@ ctx.on(
     if (
       agent.session.header.parentSession ||
       agent.session.header.origin === 'subagent' ||
-      ctx.agents.list().length !== 1
+      (!isResumeMode && ctx.agents.list().length !== 1)
     )
       process.send('invalid-owner')
   },
@@ -169,6 +206,7 @@ await ctx.plugin(plugin, {
   cwd: process.argv[2],
   directory: process.argv[2],
   profileManifest,
+  ...(isResumeMode ? { parallelism: 2 } : {}),
 })
 process.send('ready')
 process.on('disconnect', () =>

@@ -99,18 +99,37 @@ function createMockDshHost(
                   idx = buf.indexOf('\n')
                   continue
                 }
+                const parentRow = args.resumeTaskId
+                  ? tasks.get(args.resumeTaskId)
+                  : null
+                if (args.resumeTaskId && !parentRow) {
+                  reply({
+                    isError: true,
+                    content: [{ type: 'text', text: 'Task not found' }],
+                  })
+                  idx = buf.indexOf('\n')
+                  continue
+                }
                 const resolvedModel =
                   args.model ||
                   models.find((m) => m.roles?.includes(args.role))?.model ||
+                  parentRow?.model ||
                   models[0]?.model ||
                   'fixture/default'
                 const taskId = randomBytes(32).toString('base64url')
                 const now = new Date().toISOString()
+                const turn = parentRow ? (parentRow.turn || 1) + 1 : 1
                 tasks.set(taskId, {
                   taskId,
-                  role: routing === 'native' ? null : (args.role ?? 'coder'),
+                  role:
+                    routing === 'native'
+                      ? null
+                      : (args.role ?? parentRow?.role ?? 'coder'),
                   model: resolvedModel,
-                  cwd: args.cwd ?? null,
+                  cwd: args.cwd ?? parentRow?.cwd ?? null,
+                  resumeTaskId: args.resumeTaskId ?? null,
+                  onBusy: args.onBusy ?? null,
+                  turn,
                   status: 'queued',
                   createdAt: now,
                   startedAt: null,
@@ -121,14 +140,22 @@ function createMockDshHost(
                     { seq: 1, at: now, type: 'status', status: 'queued' },
                   ],
                 })
+                const submitRes = {
+                  taskId,
+                  status: 'queued',
+                  turn,
+                  ...(args.resumeTaskId
+                    ? { resumedFromTaskId: args.resumeTaskId }
+                    : {}),
+                }
                 reply({
                   content: [
                     {
                       type: 'text',
-                      text: JSON.stringify({ taskId, status: 'queued' }),
+                      text: JSON.stringify(submitRes),
                     },
                   ],
-                  structuredContent: { taskId, status: 'queued' },
+                  structuredContent: submitRes,
                 })
               } else if (name === 'get_task') {
                 const row = tasks.get(args.taskId)
@@ -1183,4 +1210,226 @@ test('PreToolUse automatically forwards active workspace cwd, honors explicit cw
     assert.ok(!res.isError, JSON.stringify(res))
     assert.equal(host.tasks.get(res.structuredContent.taskId).cwd, null)
   }
+})
+
+test('MCP wrapper forwards resumeTaskId & onBusy, preserves thread lineage, and skips autoCwd/global override', async (t) => {
+  const dir = await makeTempDir(t)
+  const dataDir = join(dir, 'data')
+  const socketPath = join(dir, 'mcp.sock')
+  const host = createMockDshHost(socketPath)
+  await host.start()
+  t.after(() => host.stop())
+
+  const serverProc = spawn(
+    process.execPath,
+    [
+      join(PLUGIN_ROOT, 'mcp', 'server.mjs'),
+      `--data-dir=${dataDir}`,
+      `--socket=${socketPath}`,
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  t.after(() => serverProc.kill('SIGTERM'))
+  const rpc = createStdioRpcClient(serverProc)
+  await rpc.request('initialize', {
+    protocolVersion: '2025-03-26',
+    capabilities: {},
+    clientInfo: { name: 'test', version: '1.0' },
+  })
+  rpc.notify('notifications/initialized', {})
+
+  // Reject onBusy without resumeTaskId at wrapper boundary
+  const badBusy = await rpc.request('tools/call', {
+    name: 'run_agent',
+    arguments: { prompt: 'bad', onBusy: 'interrupt' },
+  })
+  assert.equal(badBusy.isError, true)
+  assert.match(badBusy.content[0].text, /onBusy requires resumeTaskId/i)
+
+  // Submit turn 1 in /tmp/projects/alpha under conv-resume
+  const store = new PluginTaskStore(dataDir)
+  store.recordPendingRun({
+    prompt: 'first turn',
+    conversationId: 'conv-resume',
+    workspacePath: '/tmp/projects/alpha',
+  })
+  store.close()
+
+  const turn1 = await rpc.request('tools/call', {
+    name: 'run_agent',
+    arguments: { role: 'coder', prompt: 'first turn' },
+  })
+  assert.ok(!turn1.isError, JSON.stringify(turn1))
+  const t1Id = turn1.structuredContent.taskId
+
+  // Change global preference and active workspace before turn 2
+  const prefStore = new PluginTaskStore(dataDir)
+  prefStore.setModelPreference('__global__', {
+    role: 'reviewer',
+    model: 'fixture/pro-model',
+  })
+  prefStore.recordPendingRun({
+    prompt: 'second turn interrupt',
+    conversationId: 'conv-resume',
+    workspacePath: '/tmp/projects/beta',
+  })
+  prefStore.close()
+
+  const turn2 = await rpc.request('tools/call', {
+    name: 'run_agent',
+    arguments: {
+      resumeTaskId: t1Id,
+      onBusy: 'interrupt',
+      prompt: 'second turn interrupt',
+    },
+  })
+  assert.ok(!turn2.isError, JSON.stringify(turn2))
+  const t2Id = turn2.structuredContent.taskId
+  assert.equal(turn2.structuredContent.turn, 2)
+  assert.equal(turn2.structuredContent.resumedFromTaskId, t1Id)
+
+  // Upstream host received resumeTaskId + onBusy, inherited original role/model/cwd (not global pref or beta cwd)
+  const upstreamT2 = host.tasks.get(t2Id)
+  assert.equal(upstreamT2.resumeTaskId, t1Id)
+  assert.equal(upstreamT2.onBusy, 'interrupt')
+  assert.equal(upstreamT2.role, 'coder')
+  assert.equal(upstreamT2.model, 'fixture/role-model')
+  assert.equal(upstreamT2.cwd, '/tmp/projects/alpha')
+
+  // Local plugin store tracks thread lineage and inherits workspace/conversation
+  const verifyStore = new PluginTaskStore(dataDir)
+  t.after(() => verifyStore.close())
+  const localT2 = verifyStore.getTask(t2Id)
+  assert.equal(localT2.resumedFromTaskId, t1Id)
+  assert.equal(localT2.rootTaskId, t1Id)
+  assert.equal(localT2.turnNumber, 2)
+  assert.equal(localT2.conversationId, 'conv-resume')
+  assert.equal(localT2.workspacePath, '/tmp/projects/alpha')
+
+  // Hook transcript extraction must not mistake resumeTaskId/resumedFromTaskId for taskId
+  const { extractTaskIdFromTranscript } = await import(
+    '../antigravity-plugin/hooks/track-task.mjs'
+  )
+  const transcriptFile = join(dir, 'transcript.jsonl')
+  await writeFile(
+    transcriptFile,
+    JSON.stringify({
+      step_index: 2,
+      text: `{"resumeTaskId":"${t1Id}","resumedFromTaskId":"${t1Id}","taskId":"${t2Id}","status":"queued"}`,
+    }) + '\n',
+  )
+  assert.equal(extractTaskIdFromTranscript(transcriptFile, 2), t2Id)
+})
+
+test('Tasks scheduler enforces per-session queue & interrupt semantics with unit runtime', async (t) => {
+  const { TaskStore } = await import('../src/store.js')
+  const { Tasks } = await import('../src/tasks.js')
+  const dir = await makeTempDir(t)
+  const store = new TaskStore(join(dir, 'tasks.sqlite'))
+  const executions = []
+  const gates = new Map()
+
+  const runtime = {
+    async select(role, model) {
+      return {
+        role: role ?? 'coder',
+        route: {
+          provider: 'fixture',
+          model: (model ?? 'fixture/role-model').replace(/^fixture\//, ''),
+        },
+      }
+    },
+    async resolveCwd(requested) {
+      return requested ?? dir
+    },
+    async execute(job, signal, emit, onSessionReady) {
+      executions.push({
+        prompt: job.prompt,
+        sessionId: job.sessionId,
+        resume: job.resume,
+      })
+      if (!job.resume) onSessionReady?.()
+      if (job.prompt.startsWith('wait-')) {
+        const d = Promise.withResolvers()
+        gates.set(job.prompt, d)
+        const onAbort = () => d.reject(new Error('aborted'))
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          await d.promise
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+          gates.delete(job.prompt)
+        }
+      }
+      return `ok:${job.prompt}:resume=${job.resume}`
+    },
+  }
+
+  const tasks = new Tasks(store, runtime, 2)
+  t.after(() => tasks.close())
+
+  const waitForGate = async (prompt) => {
+    for (let i = 0; i < 100; i++) {
+      if (gates.has(prompt)) return gates.get(prompt)
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    throw new Error(`gate ${prompt} never opened`)
+  }
+  const waitDone = async (taskId) => {
+    for (let i = 0; i < 100; i++) {
+      const s = store.get(taskId)
+      if (!['queued', 'running'].includes(s.status)) return s
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    throw new Error(`task ${taskId} never settled`)
+  }
+
+  // Start slow turn 1 on session A
+  const t1 = await tasks.run({ role: 'coder', prompt: 'wait-1' })
+  const gate1 = await waitForGate('wait-1')
+
+  // Queue turn 2 on session A; meanwhile independent session B runs immediately on slot 2
+  const t2 = await tasks.run({
+    resumeTaskId: t1.taskId,
+    onBusy: 'queue',
+    prompt: 'after-1',
+  })
+  const other = await tasks.run({ role: 'coder', prompt: 'parallel-b' })
+  assert.equal((await waitDone(other.taskId)).status, 'succeeded')
+  assert.equal(store.get(t2.taskId).status, 'queued')
+
+  // Release turn 1 -> turn 2 resumes same session
+  gate1.resolve()
+  assert.equal((await waitDone(t1.taskId)).status, 'succeeded')
+  const t2Done = await waitDone(t2.taskId)
+  assert.equal(t2Done.status, 'succeeded')
+  assert.equal(t2Done.result, 'ok:after-1:resume=true')
+
+  // Start slow turn 3, queue turn 4, then interrupt with turn 5
+  const t3 = await tasks.run({ resumeTaskId: t2.taskId, prompt: 'wait-3' })
+  await waitForGate('wait-3')
+  const t4 = await tasks.run({
+    resumeTaskId: t3.taskId,
+    onBusy: 'queue',
+    prompt: 'cancelled-queue',
+  })
+  const t5 = await tasks.run({
+    resumeTaskId: t3.taskId,
+    onBusy: 'interrupt',
+    prompt: 'interrupt-winner',
+  })
+
+  assert.equal((await waitDone(t4.taskId)).status, 'cancelled')
+  assert.equal((await waitDone(t3.taskId)).status, 'cancelled')
+  const t5Done = await waitDone(t5.taskId)
+  assert.equal(t5Done.status, 'succeeded')
+  assert.equal(t5Done.result, 'ok:interrupt-winner:resume=true')
+
+  // All resumed turns shared the exact same DSH sessionId
+  const sessionA = executions.find((e) => e.prompt === 'wait-1').sessionId
+  assert.equal(executions.find((e) => e.prompt === 'after-1').sessionId, sessionA)
+  assert.equal(
+    executions.find((e) => e.prompt === 'interrupt-winner').sessionId,
+    sessionA,
+  )
 })

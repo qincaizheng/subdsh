@@ -10,7 +10,8 @@ import {
 import { z } from 'zod'
 import { PublicError } from './store.js'
 
-const id = { taskId: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }
+const taskIdSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+const id = { taskId: taskIdSchema }
 const tools = new Map([
   [
     'list_models',
@@ -23,11 +24,13 @@ const tools = new Map([
   [
     'run_agent',
     [
-      'Submit work using a configured role or a model ID from list_models, with optional workspace cwd.',
+      'Submit work using a configured role or a model ID from list_models, with optional workspace cwd. Pass resumeTaskId to continue an existing subagent session, and onBusy ("queue" or "interrupt", default "queue") to control behavior when that subagent is currently running.',
       z.strictObject({
         role: z.string().min(1).optional(),
         model: z.string().min(1).optional(),
         cwd: z.string().min(1).optional(),
+        resumeTaskId: taskIdSchema.optional(),
+        onBusy: z.enum(['queue', 'interrupt']).optional(),
         prompt: z
           .string()
           .min(1)

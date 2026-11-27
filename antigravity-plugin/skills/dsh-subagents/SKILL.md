@@ -16,8 +16,8 @@ Use this skill whenever delegating work to subagents (`list_models`, `run_agent`
 ## Tools
 
 - `list_models({})`: Discover selectable model IDs, routing mode (`role` / `native`), matching roles, and any saved global preference.
-- `run_agent({ prompt, role?, model?, cwd? })`: Submit an independent task; returns `{ taskId, status: "queued" }`. The active Antigravity workspace directory is automatically forwarded as `cwd` unless explicitly overridden.
-- `get_task({ taskId })`: Check task status (`queued` / `running` / `succeeded` / `failed` / `cancelled`), `role`, `model`, timestamps, and final `result` or `error`.
+- `run_agent({ prompt, role?, model?, cwd?, resumeTaskId?, onBusy? })`: Submit a new task or continue an existing subagent session; returns `{ taskId, status: "queued", turn, resumedFromTaskId? }`. For fresh tasks, the active Antigravity workspace directory is automatically forwarded as `cwd` unless explicitly overridden. Pass `resumeTaskId` to reuse an existing subagent's persisted DSH session context (inheriting its model and `cwd` unless overridden), and optionally set `onBusy: "queue"` (default, wait for the running turn to finish) or `onBusy: "interrupt"` (cancel the active/queued turn on that subagent and run the new prompt next).
+- `get_task({ taskId })`: Check task status (`queued` / `running` / `succeeded` / `failed` / `cancelled`), `role`, `model`, `turn`, timestamps, and final `result` or `error`.
 - `get_task_events({ taskId, cursor, limit })`: Read incremental step and tool execution events starting after `cursor` (pass `nextCursor` on subsequent polls).
 - `cancel_task({ taskId })`: Cancel a queued or running task.
 - `list_tasks({ scope, conversationId, status, limit })`: List recorded DSH subagent tasks (`scope: "session"` or `"all"`).

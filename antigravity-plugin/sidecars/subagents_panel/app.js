@@ -389,12 +389,17 @@
               ? `<span class="model-badge" title="${esc(t.model)}">${esc(shortModel(t.model))}</span>`
               : '')
           : `<span class="role-badge" title="${esc(t.model || 'default')}">${esc(shortModel(t.model) || 'default')}</span>`
+        const resumeBadge =
+          t.resumedFromTaskId || (t.turnNumber && t.turnNumber > 1)
+            ? `<span class="model-badge" title="复用子代理${t.resumedFromTaskId ? ` (来自 ${esc(shortId(t.resumedFromTaskId))})` : ''}">↩ R${t.turnNumber || 2}</span>`
+            : ''
         return (
           `<button type="button" class="task-item${isActive ? ' active' : ''}" data-task-id="${esc(t.taskId)}" role="option" aria-selected="${isActive}">` +
             `<div class="task-item-top">` +
               `<span class="task-role-wrap">` +
                 `<span class="status-dot ${esc(t.status)}"></span>` +
                 roleOrModelBadge +
+                resumeBadge +
               `</span>` +
               `<span class="status-text ${esc(t.status)}">${esc(statusLabel)}</span>` +
             `</div>` +
@@ -455,11 +460,17 @@
       ? task.workspacePath.split(/[\\/]/).filter(Boolean).pop() || task.workspacePath
       : ''
 
+    const detailResumeBadge =
+      task.resumedFromTaskId || (task.turnNumber && task.turnNumber > 1)
+        ? `<span class="model-badge" title="复用子代理${task.resumedFromTaskId ? ` (来自 ${esc(task.resumedFromTaskId)})` : ''}">↩ 第 ${task.turnNumber || 2} 轮</span>`
+        : ''
+
     $('detail-header').innerHTML =
       `<div class="detail-title-group">` +
         `<span class="status-dot ${esc(task.status)}"></span>` +
         (task.role ? `<span class="role-badge">${esc(task.role)}</span>` : '') +
         (task.model ? `<span class="model-badge" title="${esc(task.model)}">${esc(task.model)}</span>` : '') +
+        detailResumeBadge +
         (wsShort ? `<span class="model-badge" title="工作目录: ${esc(task.workspacePath)}">📁 ${esc(wsShort)}</span>` : '') +
         `<span class="status-text ${esc(task.status)}">${esc(statusLabel)}</span>` +
         `<span class="meta-chip" title="创建于 ${esc(task.createdAt)}">${esc(fmtTime(task.createdAt))}${dur ? ` · 耗时 ${esc(dur)}` : ''}</span>` +

@@ -655,11 +655,15 @@
               const dur = fmtDur(t)
               const preview = (t.prompt || '').trim() || '(外部任务)'
               const badgeText = t.role || shortModel(t.model) || 'default'
+              const turnTag =
+                t.resumedFromTaskId || (t.turnNumber && t.turnNumber > 1)
+                  ? ` · ↩ R${t.turnNumber || 2}`
+                  : ''
               return (
                 `<button type="button" class="dsh-ov-row${active ? ' active' : ''}" data-dsh-task="${esc(t.taskId)}">` +
                   `<div class="dsh-ov-row-top">` +
                     `<span class="dsh-ov-dot" data-status="${esc(t.status)}"></span>` +
-                    `<span class="dsh-ov-role" title="${esc(t.model || badgeText)}">${esc(badgeText)}</span>` +
+                    `<span class="dsh-ov-role" title="${esc(t.model || badgeText)}">${esc(badgeText)}${turnTag}</span>` +
                     `<span class="dsh-ov-prompt">${esc(preview)}</span>` +
                   `</div>` +
                   `<div class="dsh-ov-row-meta">` +
@@ -676,6 +680,10 @@
       const canCancel = selected.status === 'queued' || selected.status === 'running'
       const events = Array.isArray(selected.events) ? selected.events : []
       const actorBadge = selected.role || shortModel(selected.model) || 'default'
+      const selectedTurnTag =
+        selected.resumedFromTaskId || (selected.turnNumber && selected.turnNumber > 1)
+          ? ` · ↩ 第 ${selected.turnNumber || 2} 轮`
+          : ''
       const replyHtml =
         selected.status === 'succeeded'
           ? `<div class="dsh-ov-msg assistant">` +
@@ -696,7 +704,7 @@
           `<div class="dsh-ov-detail-head">` +
             `<div class="dsh-ov-detail-left">` +
               `<span class="dsh-ov-dot" data-status="${esc(selected.status)}"></span>` +
-              `<span class="dsh-ov-role" title="${esc(selected.model || actorBadge)}">${esc(actorBadge)}</span>` +
+              `<span class="dsh-ov-role" title="${esc(selected.model || actorBadge)}">${esc(actorBadge)}${selectedTurnTag}</span>` +
               `<span>${esc(STATUS_LABEL[selected.status] || selected.status)}</span>` +
             `</div>` +
             `<div class="dsh-ov-detail-actions">` +

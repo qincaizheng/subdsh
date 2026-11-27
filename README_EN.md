@@ -131,8 +131,8 @@ Disconnecting or restarting an external client does **not** interrupt running DS
 | Tool | Source | Arguments | Description |
 | :--- | :--- | :--- | :--- |
 | `list_models` | DSH Host + Wrapper | `{}` | Return routing mode (`role` / `native`), selectable `provider/model` entries, and matching roles. |
-| `run_agent` | DSH Host + Wrapper | `{ prompt, role?, model?, cwd? }` | Submit a task using a role or `model` from `list_models`; the Antigravity plugin automatically forwards the active workspace `cwd` (DSH accepts any existing absolute directory path, falling back to `config.cwd`) so cross-project writes are not blocked by `workspace-write`. |
-| `get_task` | DSH Host + Wrapper | `{ taskId }` | Fetch `status`, `role` (`null` in native mode), `model` (`provider/model`), `cwd`, UTC timestamps, and `result` or `error`. |
+| `run_agent` | DSH Host + Wrapper | `{ prompt, role?, model?, cwd?, resumeTaskId?, onBusy? }` | Submit a task using a role or `model` from `list_models`; for new tasks, the Antigravity plugin automatically forwards the active workspace `cwd`. Pass a prior `resumeTaskId` to continue that subagent's persisted DSH session via `ctx.agents.resume` (inheriting model and `cwd` by default), with `onBusy: "queue"` (default) or `"interrupt"` to control behavior when the subagent is still running. |
+| `get_task` | DSH Host + Wrapper | `{ taskId }` | Fetch `status`, `role` (`null` in native mode), `model` (`provider/model`), `cwd`, `turn`, UTC timestamps, and `result` or `error`. |
 | `get_task_events` | DSH Host + Wrapper | `{ taskId, cursor?, limit? }` | Page through incremental step/tool events (`limit` 1–200, default 50). Reuse `nextCursor` on the next poll. |
 | `cancel_task` | DSH Host + Wrapper | `{ taskId }` | Cancel a queued or running task; safe to call repeatedly. |
 | `list_tasks` | Wrapper Only | `{ scope?, conversationId?, status?, limit? }` | Query locally recorded tasks (`"session"` or `"all"`) and refresh active statuses from the DSH host when online. |
@@ -145,7 +145,11 @@ Disconnecting or restarting an external client does **not** interrupt running DS
 
 // 2. Submit task (non-blocking)
 {"name": "run_agent", "arguments": {"model": "provider/model-id", "prompt": "Explain cursor pagination in two sentences without using tools."}}
-// -> {"taskId": "<43-char-base64url>", "status": "queued"}
+// -> {"taskId": "<43-char-base64url>", "status": "queued", "turn": 1}
+
+// 2b. Reuse the same subagent session (onBusy: "queue" or "interrupt")
+{"name": "run_agent", "arguments": {"resumeTaskId": "<taskId>", "onBusy": "queue", "prompt": "Now add a short SQL example."}}
+// -> {"taskId": "<new-43-char-base64url>", "status": "queued", "turn": 2, "resumedFromTaskId": "<taskId>"}
 
 // 3. Poll progress events incrementally
 {"name": "get_task_events", "arguments": {"taskId": "<taskId>", "cursor": 0, "limit": 50}}

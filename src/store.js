@@ -33,6 +33,22 @@ export class TaskStore {
         if (!cols.has('cwd')) {
           this.db.exec('ALTER TABLE tasks ADD COLUMN cwd TEXT')
         }
+        if (!cols.has('session_id')) {
+          this.db.exec('ALTER TABLE tasks ADD COLUMN session_id TEXT')
+        }
+        if (!cols.has('session_ready')) {
+          this.db.exec(
+            'ALTER TABLE tasks ADD COLUMN session_ready INTEGER NOT NULL DEFAULT 0',
+          )
+        }
+        if (!cols.has('turn')) {
+          this.db.exec(
+            'ALTER TABLE tasks ADD COLUMN turn INTEGER NOT NULL DEFAULT 1',
+          )
+        }
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id)',
+        )
         const error = 'DSH service interrupted before task completion'
         for (const { key } of this.db
           .prepare("SELECT key FROM tasks WHERE status IN ('queued','running')")
@@ -55,15 +71,52 @@ export class TaskStore {
       throw error
     }
   }
-  add(key, role, model, cwd = null) {
+  add(key, role, model, cwd = null, sessionId = null) {
+    let turn = 1
     this.tx(() => {
+      if (sessionId) {
+        const row = this.db
+          .prepare(
+            'SELECT COALESCE(MAX(turn), 0) + 1 AS nextTurn FROM tasks WHERE session_id=?',
+          )
+          .get(sessionId)
+        turn = Number(row?.nextTurn) || 1
+      }
       this.db
         .prepare(
-          "INSERT INTO tasks(key,role,model,cwd,status,createdAt) VALUES(?,?,?,?,'queued',?)",
+          "INSERT INTO tasks(key,role,model,cwd,session_id,session_ready,turn,status,createdAt) VALUES(?,?,?,?,?,0,?,'queued',?)",
         )
-        .run(key, role ?? '', model, cwd, now())
+        .run(key, role ?? '', model, cwd, sessionId, turn, now())
       this.event(key, { type: 'status', status: 'queued' })
     })
+    return turn
+  }
+  isSessionReady(sessionId) {
+    if (!sessionId) return false
+    return Boolean(
+      this.db
+        .prepare(
+          'SELECT 1 FROM tasks WHERE session_id=? AND session_ready=1 LIMIT 1',
+        )
+        .get(sessionId),
+    )
+  }
+  markSessionReady(key) {
+    this.tx(() => {
+      this.db.prepare('UPDATE tasks SET session_ready=1 WHERE key=?').run(key)
+    })
+  }
+  getForResume(taskId) {
+    const row = this.db
+      .prepare(
+        "SELECT key, NULLIF(role,'') AS role, model, cwd, session_id AS sessionId, status, turn FROM tasks WHERE key=?",
+      )
+      .get(digest(taskId))
+    if (!row) throw new PublicError('Task not found')
+    if (!row.sessionId) {
+      throw new PublicError('Task does not have a resumable session')
+    }
+    return row
   }
   start(key) {
     this.tx(() => {
@@ -102,7 +155,7 @@ export class TaskStore {
   get(taskId) {
     const row = this.db
       .prepare(
-        "SELECT NULLIF(role,'') AS role,model,cwd,status,createdAt,startedAt,endedAt,result,error FROM tasks WHERE key=?",
+        "SELECT NULLIF(role,'') AS role,model,cwd,turn,status,createdAt,startedAt,endedAt,result,error FROM tasks WHERE key=?",
       )
       .get(digest(taskId))
     if (!row) throw new PublicError('Task not found')

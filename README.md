@@ -131,8 +131,8 @@ bash install.sh --dry-run                      # 仅预览变更，不写入文�
 | 工具名 | 提供方 | 参数 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `list_models` | DSH 宿主 + 包装层 | `{}` | 查询当前路由模式（`role` / `native`）、可用 `provider/model` 列表及对应角色。 |
-| `run_agent` | DSH 宿主 + 包装层 | `{ prompt, role?, model?, cwd? }` | 按角色或 `list_models` 返回的模型提交子代理任务；Antigravity 插件会自动透传当前会话工作区 `cwd`（DSH 接受任意已存在的绝对目录路径，未传时使用默认 `config.cwd`），避免跨项目写入被 `workspace-write` 沙箱拦截。 |
-| `get_task` | DSH 宿主 + 包装层 | `{ taskId }` | 查询任务 `status`、`role`（原生模式为 `null`）、`model`（`provider/model`）、`cwd`、UTC 时间戳及 `result` / `error`。 |
+| `run_agent` | DSH 宿主 + 包装层 | `{ prompt, role?, model?, cwd?, resumeTaskId?, onBusy? }` | 按角色或 `list_models` 返回的模型提交子代理任务；首次提交时 Antigravity 插件会自动透传当前会话工作区 `cwd`。传入历史 `resumeTaskId` 可基于 DSH `ctx.agents.resume` 复用该子代理的持久化会话上下文（默认继承原模型与 `cwd`），并支持通过 `onBusy: "queue"`（默认排队）或 `"interrupt"`（打断该子代理当前运行/排队轮次并插队执行）控制忙时行为。 |
+| `get_task` | DSH 宿主 + 包装层 | `{ taskId }` | 查询任务 `status`、`role`（原生模式为 `null`）、`model`（`provider/model`）、`cwd`、`turn`、UTC 时间戳及 `result` / `error`。 |
 | `get_task_events` | DSH 宿主 + 包装层 | `{ taskId, cursor?, limit? }` | 分页读取增量事件（`limit` 1–200，默认 50），下次轮询传入上次返回的 `nextCursor`。 |
 | `cancel_task` | DSH 宿主 + 包装层 | `{ taskId }` | 取消排队中或运行中的任务；重复调用幂等安全。 |
 | `list_tasks` | 仅包装层 | `{ scope?, conversationId?, status?, limit? }` | 查询本地记录的任务列表（`"session"` 或 `"all"`），DSH 在线时自动刷新活跃任务状态。 |
@@ -145,7 +145,11 @@ bash install.sh --dry-run                      # 仅预览变更，不写入文�
 
 // 2. 提交任务（异步返回，不阻塞）
 {"name": "run_agent", "arguments": {"model": "provider/model-id", "prompt": "不使用工具，用两句中文解释游标分页。"}}
-// -> {"taskId": "<43 位 base64url>", "status": "queued"}
+// -> {"taskId": "<43 位 base64url>", "status": "queued", "turn": 1}
+
+// 2b. 复用已有子代理继续对话（onBusy 支持 "queue" 排队或 "interrupt" 打断当前轮次）
+{"name": "run_agent", "arguments": {"resumeTaskId": "<taskId>", "onBusy": "queue", "prompt": "再补一个 SQL 例子。"}}
+// -> {"taskId": "<新的 43 位 base64url>", "status": "queued", "turn": 2, "resumedFromTaskId": "<taskId>"}
 
 // 3. 增量轮询事件
 {"name": "get_task_events", "arguments": {"taskId": "<taskId>", "cursor": 0, "limit": 50}}

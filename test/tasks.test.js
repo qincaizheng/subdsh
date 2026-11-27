@@ -239,3 +239,122 @@ test('per-task cwd accepts existing absolute directories and rejects invalid pat
   assert.equal(done.status, 'succeeded')
   assert.ok(done.cwd.endsWith('/mchero'))
 })
+
+test('resumeTaskId reuses persisted DSH session across turns, restarts, queue and interrupt', async (t) => {
+  const d = await directory(t)
+  const otherDir = await directory(t)
+  const h = await host(t, d, 'resume')
+  const c = await client(t, d)
+
+  // Validation: onBusy without resumeTaskId and unknown resumeTaskId fail cleanly
+  await rejected(c, 'run_agent', {
+    role: 'coder',
+    onBusy: 'interrupt',
+    prompt: 'invalid',
+  })
+  await rejected(c, 'run_agent', {
+    resumeTaskId: randomBytes(32).toString('base64url'),
+    prompt: 'missing',
+  })
+
+  // 1. Turn 1 -> Turn 2 cold resume preserving full conversation history & inheriting role/model/cwd
+  const t1 = await call(c, 'run_agent', { role: 'coder', prompt: 'turn-one' })
+  assert.equal(t1.turn, 1)
+  const r1 = await terminal(c, t1.taskId)
+  assert.equal(r1.status, 'succeeded')
+  assert.equal(r1.result, 'history=turn-one')
+
+  // Reject mismatched cwd on resume
+  await rejected(c, 'run_agent', {
+    resumeTaskId: t1.taskId,
+    cwd: otherDir,
+    prompt: 'wrong-cwd',
+  })
+
+  const t2 = await call(c, 'run_agent', {
+    resumeTaskId: t1.taskId,
+    prompt: 'turn-two',
+  })
+  assert.equal(t2.turn, 2)
+  assert.equal(t2.resumedFromTaskId, t1.taskId)
+  const r2 = await terminal(c, t2.taskId)
+  assert.equal(r2.status, 'succeeded')
+  assert.equal(r2.turn, 2)
+  assert.equal(r2.role, 'coder')
+  assert.equal(r2.result, 'history=turn-one|turn-two')
+
+  // 2. onBusy: 'queue' waits for active turn without blocking unrelated sessions
+  const slowQ = await call(c, 'run_agent', {
+    resumeTaskId: t2.taskId,
+    prompt: 'slow-queue',
+  })
+  await h.saw('streaming:slow-queue')
+  const queuedFollow = await call(c, 'run_agent', {
+    resumeTaskId: slowQ.taskId,
+    onBusy: 'queue',
+    prompt: 'after-queue',
+  })
+  // Unrelated subagent runs immediately on slot 2 while session 1 is busy
+  const otherTask = await call(c, 'run_agent', {
+    role: 'coder',
+    prompt: 'independent-work',
+  })
+  const otherDone = await terminal(c, otherTask.taskId)
+  assert.equal(otherDone.status, 'succeeded')
+  assert.equal(otherDone.result, 'history=independent-work')
+  assert.equal(
+    (await call(c, 'get_task', { taskId: queuedFollow.taskId })).status,
+    'queued',
+  )
+
+  h.child.send('release')
+  const slowQDone = await terminal(c, slowQ.taskId)
+  assert.equal(slowQDone.status, 'succeeded')
+  const queuedDone = await terminal(c, queuedFollow.taskId)
+  assert.equal(queuedDone.status, 'succeeded')
+  assert.equal(
+    queuedDone.result,
+    'history=turn-one|turn-two|slow-queue|after-queue',
+  )
+
+  // 3. onBusy: 'interrupt' cancels both queued and running turns on the same session and takes over
+  const slowInt = await call(c, 'run_agent', {
+    resumeTaskId: queuedFollow.taskId,
+    prompt: 'slow-interrupt',
+  })
+  await h.saw('streaming:slow-interrupt')
+  const doomedQueued = await call(c, 'run_agent', {
+    resumeTaskId: slowInt.taskId,
+    onBusy: 'queue',
+    prompt: 'doomed-queued',
+  })
+  const interrupter = await call(c, 'run_agent', {
+    resumeTaskId: slowInt.taskId,
+    onBusy: 'interrupt',
+    prompt: 'takeover',
+  })
+  await h.saw('aborted:slow-interrupt')
+  const doomedState = await terminal(c, doomedQueued.taskId)
+  assert.equal(doomedState.status, 'cancelled')
+  const interruptedState = await terminal(c, slowInt.taskId)
+  assert.equal(interruptedState.status, 'cancelled')
+  const takeoverDone = await terminal(c, interrupter.taskId)
+  assert.equal(takeoverDone.status, 'succeeded')
+  assert.match(takeoverDone.result, /^history=turn-one\|turn-two\|.*takeover$/)
+
+  // 4. Cold resume survives full DSH host restart
+  await c.close()
+  await h.stop()
+  await host(t, d, 'resume')
+  const c2 = await client(t, d)
+  const afterRestart = await call(c2, 'run_agent', {
+    resumeTaskId: interrupter.taskId,
+    prompt: 'after-restart',
+  })
+  const afterRestartDone = await terminal(c2, afterRestart.taskId)
+  assert.equal(afterRestartDone.status, 'succeeded')
+  assert.match(
+    afterRestartDone.result,
+    /^history=turn-one\|turn-two\|.*takeover\|after-restart$/,
+  )
+})
