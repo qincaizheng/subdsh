@@ -319,6 +319,20 @@ test('static plugin manifests are valid JSON and reference existing files', asyn
   assert.ok(hooksJson['dsh-subagents-tracker']?.PreToolUse?.length)
   assert.ok(hooksJson['dsh-subagents-tracker']?.PostToolUse?.length)
   assert.ok(existsSync(join(PLUGIN_ROOT, 'hooks', 'track-task.mjs')))
+  assert.equal(hooksJson['no-async-shell-guard']?.enabled, true)
+  assert.equal(
+    hooksJson['no-async-shell-guard']?.PreToolUse?.[0]?.matcher,
+    '^run_command$|^schedule$',
+  )
+  assert.equal(
+    hooksJson['no-async-shell-guard']?.PreToolUse?.[0]?.hooks?.[0]?.command,
+    'node ./hooks/no-async-shell-guard.mjs',
+  )
+  assert.equal(
+    hooksJson['no-async-shell-guard']?.PreToolUse?.[0]?.hooks?.[0]?.timeout,
+    5,
+  )
+  assert.ok(existsSync(join(PLUGIN_ROOT, 'hooks', 'no-async-shell-guard.mjs')))
 
   const sidecarJson = JSON.parse(
     await readFile(
@@ -356,6 +370,10 @@ test('static plugin manifests are valid JSON and reference existing files', asyn
   assert.match(readmeEn, /README\.md/)
 
   const rulesMd = await readFile(join(PLUGIN_ROOT, 'rules', 'AGENTS.md'), 'utf8')
+  assert.match(rulesMd, /run_command/)
+  assert.match(rulesMd, /schedule/)
+  assert.match(rulesMd, /mcp_agy-fast_fast_run_checks/)
+  assert.match(rulesMd, /wait_task/)
   assert.match(rulesMd, /run_agent/)
   assert.match(rulesMd, /invoke_subagent/)
   assert.match(rulesMd, /browser/)
@@ -1529,4 +1547,174 @@ test('MCP wrapper wait_task supports parallel batch mode=any/all, does not block
   t.after(() => verifyStore.close())
   assert.equal(verifyStore.getTask(id1).result, 'final-answer-1')
   assert.equal(verifyStore.getTask(id2).result, 'early-answer-2')
+})
+
+test('no-async-shell-guard PreToolUse hook blocks run_command and schedule, allows other tools, and fails open on bad input', () => {
+  const runGuard = (stdinPayload, envOverrides = {}) => {
+    const input =
+      typeof stdinPayload === 'string'
+        ? stdinPayload
+        : JSON.stringify(stdinPayload)
+    const res = spawnSync(
+      process.execPath,
+      ['./hooks/no-async-shell-guard.mjs'],
+      {
+        cwd: PLUGIN_ROOT,
+        input,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          DSH_SUBAGENTS_ALLOW_DAEMON_RUN_COMMAND: '',
+          DSH_SUBAGENTS_ALLOW_CRON_SCHEDULE: '',
+          ...envOverrides,
+        },
+      },
+    )
+    assert.equal(res.status, 0, `unexpected exit ${res.status}: ${res.stderr}`)
+    const parsed = JSON.parse(res.stdout)
+    return { parsed, stderr: res.stderr }
+  }
+
+  const basePayload = {
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-guard-1',
+    cwd: '/tmp/workspace',
+  }
+
+  // 1. run_command variants (normal, WaitMsBeforeAsync, IsDaemon, mixed case) -> all denied by default
+  for (const toolCall of [
+    {
+      id: 'tc-1',
+      name: 'run_command',
+      args: { CommandLine: 'git status' },
+    },
+    {
+      id: 'tc-2',
+      name: 'run_command',
+      args: { CommandLine: 'npm test', WaitMsBeforeAsync: 5000 },
+    },
+    {
+      id: 'tc-3',
+      name: 'run_command',
+      args: { CommandLine: 'npm run dev', IsDaemon: true },
+    },
+    {
+      id: 'tc-4',
+      name: 'RUN_COMMAND',
+      args: { CommandLine: 'echo hi' },
+    },
+  ]) {
+    const { parsed, stderr } = runGuard({ ...basePayload, toolCall })
+    assert.equal(stderr, '')
+    assert.equal(parsed.decision, 'deny')
+    assert.match(parsed.reason, /mcp_agy-fast_fast_run_checks/)
+    assert.match(parsed.reason, /run_agent/)
+    assert.match(parsed.reason, /wait_task/)
+    assert.match(parsed.reason, /120/)
+  }
+
+  // 2. schedule variants (DurationSeconds, CronExpression, mixed case) -> all denied by default
+  for (const toolCall of [
+    {
+      id: 'tc-5',
+      name: 'schedule',
+      args: { DurationSeconds: 60, Prompt: 'check build' },
+    },
+    {
+      id: 'tc-6',
+      name: 'schedule',
+      args: { CronExpression: '*/5 * * * *', Prompt: 'poll status' },
+    },
+    {
+      id: 'tc-7',
+      name: 'Schedule',
+      args: { DurationSeconds: 10, Prompt: 'wait' },
+    },
+  ]) {
+    const { parsed, stderr } = runGuard({ ...basePayload, toolCall })
+    assert.equal(stderr, '')
+    assert.equal(parsed.decision, 'deny')
+    assert.match(parsed.reason, /wait_task/)
+    assert.match(parsed.reason, /120/)
+  }
+
+  // 3. Non-target tools -> allowed
+  for (const toolCall of [
+    { id: 'tc-8', name: 'read_file', args: { Path: '/tmp/a.txt' } },
+    {
+      id: 'tc-9',
+      name: 'mcp_agy-fast_fast_run_checks',
+      args: { commands: [{ command: 'git status' }] },
+    },
+    { id: 'tc-10', name: 'wait_task', args: { taskId: 'abc' } },
+  ]) {
+    const { parsed, stderr } = runGuard({ ...basePayload, toolCall })
+    assert.equal(stderr, '')
+    assert.deepEqual(parsed, { decision: 'allow' })
+  }
+
+  // 4. Malformed JSON / empty input -> safely fails open with valid stdout JSON
+  const emptyRes = runGuard('')
+  assert.deepEqual(emptyRes.parsed, { decision: 'allow' })
+
+  const badJsonRes = runGuard('{not-valid-json')
+  assert.deepEqual(badJsonRes.parsed, { decision: 'allow' })
+  assert.match(badJsonRes.stderr, /no-async-shell-guard/)
+
+  // 5. Optional opt-in env escape hatches (strictly off by default)
+  const allowDaemonRes = runGuard(
+    {
+      ...basePayload,
+      toolCall: {
+        id: 'tc-11',
+        name: 'run_command',
+        args: { CommandLine: 'npm run dev', IsDaemon: true },
+      },
+    },
+    { DSH_SUBAGENTS_ALLOW_DAEMON_RUN_COMMAND: 'true' },
+  )
+  assert.deepEqual(allowDaemonRes.parsed, { decision: 'allow' })
+
+  const nonDaemonStillDenied = runGuard(
+    {
+      ...basePayload,
+      toolCall: {
+        id: 'tc-12',
+        name: 'run_command',
+        args: { CommandLine: 'npm test', IsDaemon: false },
+      },
+    },
+    { DSH_SUBAGENTS_ALLOW_DAEMON_RUN_COMMAND: 'true' },
+  )
+  assert.equal(nonDaemonStillDenied.parsed.decision, 'deny')
+
+  const allowCronRes = runGuard(
+    {
+      ...basePayload,
+      toolCall: {
+        id: 'tc-13',
+        name: 'schedule',
+        args: { CronExpression: '*/5 * * * *', Prompt: 'periodic' },
+      },
+    },
+    { DSH_SUBAGENTS_ALLOW_CRON_SCHEDULE: '1' },
+  )
+  assert.deepEqual(allowCronRes.parsed, { decision: 'allow' })
+
+  const timerStillDenied = runGuard(
+    {
+      ...basePayload,
+      toolCall: {
+        id: 'tc-14',
+        name: 'schedule',
+        args: {
+          CronExpression: '*/5 * * * *',
+          DurationSeconds: 30,
+          Prompt: 'mixed',
+        },
+      },
+    },
+    { DSH_SUBAGENTS_ALLOW_CRON_SCHEDULE: '1' },
+  )
+  assert.equal(timerStillDenied.parsed.decision, 'deny')
 })

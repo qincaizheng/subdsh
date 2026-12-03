@@ -24,5 +24,20 @@
         ]
       }
     ]
+  },
+  "no-async-shell-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "^run_command$|^schedule$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/no-async-shell-guard.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }

@@ -1,5 +1,9 @@
 # DSH Subagents
 
+- **硬禁用内置 `run_command` 与 `schedule`（防掉缓存，优先级高于 `agy-fast` 的单命令建议）**：本插件已通过 `PreToolUse` Hook（`no-async-shell-guard`）硬拦截内置 `run_command` 与 `schedule`，防止超时转后台或定时器异步唤醒触发 `SYSTEM_MESSAGE` 导致 Prompt Cache 失效。**此规则优先级高于 `agy-fast` 中“单条短命令使用 `run_command`”的建议**，请直接按以下替代路由执行，避免先调用再被拦截浪费轮次：
+  - `<= 150s` 非交互 shell 命令（含单条短命令）→ 一律改用 `mcp_agy-fast_fast_run_checks` 同步执行（`commands` 数组传 1 项即可）；
+  - `> 150s` 耗时构建/测试/复杂任务 → 派发给 `dsh-subagents`（`run_agent` + `wait_task`，推荐 `timeoutSec: 120` 分段同步等待）；
+  - 禁止调用 `run_command` 与 `schedule`；交互式命令或常驻服务（如 dev server）改为请用户在本地终端手动运行。
 - **优先通过本插件派发子代理**：当需要委派编码、代码库调研、文档/架构分析、代码审查、重构、测试编写或其他独立子任务给子代理时，**优先调用 `dsh-subagents` MCP 的 `run_agent`**（而非内置 `invoke_subagent` 的 `research` 或 `self`）。
 - **派发与批量等待（避免轮询浪费输出）**：先调用 `list_models({})`。角色模式可用返回的角色或匹配的 `model`；原生模式只传目录中的 `model`，不传 `role`。`run_agent({ prompt, model?, role?, cwd?, resumeTaskId?, onBusy? })` 为**非阻塞异步提交**（首次提交默认自动透传当前会话工作区 `cwd`），同一轮可并行派发多个子代理。派发后**优先调用 `wait_task` 等待结果**，不要循环调用 `get_task` 轮询浪费主模型输出 Token：
   - 等待单任务：`wait_task({ taskId })`；
